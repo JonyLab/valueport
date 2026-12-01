@@ -5,6 +5,7 @@ import { validateItem, rowToItem } from "../items.js";
 import { hashPassword, verifyPassword } from "../password.js";
 import { validateUsername, validateSlug } from "../users.js";
 import { touchSeen } from "../usage.js";
+import { cleanupItemAlertState } from "../alerts.js";
 
 export const USER_COOKIE = "pendulum_user";
 export const OWNER_COOKIE = "pendulum_owner";
@@ -128,8 +129,11 @@ export function registerBoardRoutes(app) {
   });
 
   app.delete("/api/my/items/:id", async (c) => {
-    const { meta } = await c.env.DB.prepare("DELETE FROM items WHERE id=? AND user_id=?").bind(Number(c.req.param("id")), c.get("uid")).run();
+    const itemId = Number(c.req.param("id"));
+    const uid = c.get("uid");
+    const { meta } = await c.env.DB.prepare("DELETE FROM items WHERE id=? AND user_id=?").bind(itemId, uid).run();
     if (!meta.changes) return c.json({ ok: false, error: "not found" }, 404);
+    await cleanupItemAlertState(c.env.DB, uid, itemId);
     return c.json({ ok: true });
   });
 

@@ -59,8 +59,10 @@
   <link rel="modulepreload" href="/shared/dom.js">
   <link rel="modulepreload" href="/shared/storage-keys.js">
   <link rel="modulepreload" href="/shared/ai-common.js">
+  <link rel="modulepreload" href="/shared/valuation-alerts.js">
   <link rel="modulepreload" href="/shared/board/charts.js">
   <link rel="modulepreload" href="/shared/board/ai-settings.js">
+  <link rel="modulepreload" href="/shared/board/alert-settings.js">
   <link rel="modulepreload" href="/shared/board/page.js">
 </head>
 <body class="booting">
@@ -155,6 +157,11 @@
         <label class="field"><span class="f-lab" id="defExtLab">泡沫阈值 %</span><input id="defExt" class="plain" type="number" min="5" max="300" step="1" inputmode="decimal" placeholder="40"></label>
       </div>
       <p class="quote-note" id="defNote"></p>
+    </div>
+    <!-- 估值区间主动提醒：现价落入目标区间时通过 Webhook 主动通知 -->
+    <div class="cfg-block" id="alertCfg">
+      <div class="cfg-top"><span class="cfg-name" id="alertCfgName" data-i18n="al_title">估值区间提醒</span><span class="save-state" id="alertSave"></span></div>
+      <div id="alertCfgBody"></div>
     </div>
     <div class="cfg-block" id="aiCfg">
       <div class="cfg-top"><span class="cfg-name" id="aiCfgName">AI 模型</span><span class="save-state" id="aiSave"></span></div>

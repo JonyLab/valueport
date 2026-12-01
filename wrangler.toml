@@ -28,9 +28,11 @@ database_id = "0be2e6bd-01f6-4b58-8112-516b9a1034db"
 #   GITHUB_TOKEN              反馈直接建 GitHub issue（可选；fine-grained PAT，仓库 Issues: Read and write）
 #                             目标仓库默认 JonyLab/watchlist，可在 [vars] 设 FEEDBACK_REPO = "owner/repo"
 
-# 每天 UTC 22:30（北京时间次日 06:30，美股收盘后）同步券商账户并记录资产快照
+# 定时任务：
+#   - 每天 UTC 22:30（北京时间次日 06:30，美股收盘后）：同步券商账户、记录资产快照、刷新宏观序列、检查估值区间提醒
+#   - 每小时整点：检查已开启估值区间主动提醒的用户并推送 Webhook（无开启用户时直接跳过）
 [triggers]
-crons = ["30 22 * * *"]
+crons = ["30 22 * * *", "0 * * * *"]
 
 # 估值工作台 AI 助手：默认用 Workers AI（下面的绑定，无需 Key）。
 # 换别的服务：在 [vars] 设 AI_PROVIDER = "openai"（OpenAI 兼容协议）或 "anthropic"，
