@@ -6,6 +6,7 @@ import { hashPassword, verifyPassword } from "../password.js";
 import { validateUsername, validateSlug } from "../users.js";
 import { touchSeen } from "../usage.js";
 import { cleanupItemAlertState } from "../alerts.js";
+import { cleanupItemFundamentalState } from "../fundamental-tracking.js";
 
 export const USER_COOKIE = "pendulum_user";
 export const OWNER_COOKIE = "pendulum_owner";
@@ -129,7 +130,10 @@ export function registerBoardRoutes(app) {
       JSON.stringify(it.valuations), it.selectedValuationId, new Date().toISOString(),
       itemId, uid).run();
     if (!meta.changes) return c.json({ ok: false, error: "not found" }, 404);
-    if (prev.symbol !== it.symbol) await cleanupItemAlertState(c.env.DB, uid, itemId);
+    if (prev.symbol !== it.symbol) {
+      await cleanupItemAlertState(c.env.DB, uid, itemId);
+      await cleanupItemFundamentalState(c.env.DB, uid, itemId);
+    }
     return c.json({ ok: true });
   });
 
@@ -139,6 +143,7 @@ export function registerBoardRoutes(app) {
     const { meta } = await c.env.DB.prepare("DELETE FROM items WHERE id=? AND user_id=?").bind(itemId, uid).run();
     if (!meta.changes) return c.json({ ok: false, error: "not found" }, 404);
     await cleanupItemAlertState(c.env.DB, uid, itemId);
+    await cleanupItemFundamentalState(c.env.DB, uid, itemId);
     return c.json({ ok: true });
   });
 

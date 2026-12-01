@@ -15,6 +15,7 @@ import { registerSecEdgar } from "./sec-edgar.js";
 import { registerMacro, refreshIfStale } from "./macro.js";
 import { registerFeedback } from "./feedback.js";
 import { registerAlerts } from "./alerts.js";
+import { registerFundamentalTracking, upsertFundamentalState } from "./fundamental-tracking.js";
 import { fetchLongbridgeAssets } from "./brokers/longbridge-assets.js";
 import { fetchIbkrFlex } from "./brokers/ibkr-flex.js";
 import { fetchTigerAssets } from "./brokers/tiger.js";
@@ -44,7 +45,7 @@ registerAiChats(app);
 registerResearch(app);
 registerManagementResearch(app);
 registerBusinessReports(app);
-registerSecEdgar(app);
+registerSecEdgar(app, { onEvaluated: upsertFundamentalState });
 registerMacro(app);
 registerFeedback(app);
 const portfolio = registerPortfolio(app, {
@@ -71,6 +72,7 @@ const portfolio = registerPortfolio(app, {
 });
 registerBoardRoutes(app);
 const alerts = registerAlerts(app, { getQuotes });
+const fundamentals = registerFundamentalTracking(app);
 registerOwnerRoutes(app);
 
 /* ---------- Static HTML & SPA entry routes ---------- */
@@ -109,6 +111,7 @@ export default {
       jobs.push(
         portfolio.runDaily(env).catch((e) => console.error("daily portfolio failed:", e && e.message)),
         refreshIfStale(env).catch((e) => console.error("macro refresh failed:", e && e.message)),
+        fundamentals.runDaily(env).catch((e) => console.error("daily fundamentals failed:", e && e.message)),
       );
     }
     ctx.waitUntil(Promise.allSettled(jobs));

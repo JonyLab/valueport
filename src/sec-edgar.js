@@ -351,6 +351,7 @@ export function registerSecEdgar(app, {
   now = Date.now,
   dailyLimit = SEC_DAILY_LIMIT,
   refreshDailyLimit = SEC_REFRESH_DAILY_LIMIT,
+  onEvaluated = null,
 } = {}) {
   // Authenticated per-item SEC earnings radar + valuation assumption calibration
   app.get("/api/my/items/:id/sec-earnings", async (c) => {
@@ -381,6 +382,23 @@ export function registerSecEdgar(app, {
           scenarioMode: selectedCard?.scenarioMode,
         })
         : null;
+      if (onEvaluated && data.status === "ok" && calibration) {
+        const latestAccn = data.filings?.[0]?.accessionNumber || calibration.latestFilingDate || "none";
+        await onEvaluated(c.env.DB, uid, {
+          itemId: item.id,
+          symbol: item.symbol || "",
+          status: calibration.status,
+          signalKey: `sec:${latestAccn}`,
+          sourceKind: "sec",
+          latestLabel: calibration.latestFilingForm || "SEC",
+          latestDate: calibration.latestFilingDate || "",
+          latestUrl: calibration.latestFilingUrl || "",
+          valuedAt,
+          anomalies: calibration.anomalies || [],
+          reasons: calibration.reasons || [],
+          newsSignals: null,
+        }, { nowIso: new Date(nowMs).toISOString() }).catch(() => {});
+      }
       return c.json({
         ...data,
         item: {

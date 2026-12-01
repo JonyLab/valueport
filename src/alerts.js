@@ -29,6 +29,7 @@ const SCHEDULED_CONCURRENCY = 4;
 const MAX_PROVIDER_RESPONSE_BYTES = 4096;
 const TEST_USAGE_KEY = "_alert_test_usage";
 const CHECK_USAGE_KEY = "_alert_check_usage";
+export const FUNDAMENTAL_ALERTS_KEY = "_alert_fundamental";
 const alertContext = (uid) => `alerts:${uid}`;
 
 function isMissingTableError(e) {
@@ -119,12 +120,21 @@ async function takeAlertQuota(env, uid, key, limit) {
   return true;
 }
 
-async function decryptWebhook(env, uid, row, { selfHost = "" } = {}) {
+export async function decryptWebhook(env, uid, row, { selfHost = "" } = {}) {
   if (!row || !row.webhook_enc) return null;
   const obj = await decryptJson(env.CREDENTIALS_KEY, row.webhook_enc, alertContext(uid));
   const clean = validateWebhookUrl(obj?.webhookUrl, { selfHost });
   if (!clean) throw new Error("invalid_stored_webhook");
   return clean;
+}
+
+export async function readFundamentalAlertsEnabled(db, uid) {
+  try {
+    const r = await db.prepare("SELECT value FROM settings WHERE user_id=? AND key=?").bind(uid, FUNDAMENTAL_ALERTS_KEY).first();
+    return r ? r.value !== "0" : true;
+  } catch {
+    return true;
+  }
 }
 
 async function persistStates(db, uid, states) {
@@ -364,14 +374,15 @@ export function registerAlerts(
     c.header("Cache-Control", "no-store");
     const uid = c.get("uid");
     try {
-      const [row, states] = await Promise.all([
+      const [row, states, fundamentalAlerts] = await Promise.all([
         readConfigRow(c.env.DB, uid),
         readStates(c.env.DB, uid),
+        readFundamentalAlertsEnabled(c.env.DB, uid),
       ]);
-      return c.json({ config: rowToConfig(row), states });
+      return c.json({ config: { ...rowToConfig(row), fundamentalAlerts }, states });
     } catch (e) {
       if (isMissingTableError(e)) {
-        return c.json({ config: rowToConfig(null), states: [], migrationPending: true });
+        return c.json({ config: { ...rowToConfig(null), fundamentalAlerts: true }, states: [], migrationPending: true });
       }
       throw e;
     }
@@ -423,8 +434,16 @@ export function registerAlerts(
            last_error=NULL,
            updated_at=excluded.updated_at`
       ).bind(uid, enabled ? 1 : 0, JSON.stringify(zones), cooldownHours, webhookEnc, webhookHint, lang, nowIso).run();
-      const updated = await readConfigRow(c.env.DB, uid);
-      return c.json({ ok: true, config: rowToConfig(updated) });
+      if (typeof body?.fundamentalAlerts === "boolean") {
+        await c.env.DB.prepare(
+          "INSERT INTO settings (user_id,key,value) VALUES (?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value"
+        ).bind(uid, FUNDAMENTAL_ALERTS_KEY, body.fundamentalAlerts ? "1" : "0").run();
+      }
+      const [updated, fundamentalAlerts] = await Promise.all([
+        readConfigRow(c.env.DB, uid),
+        readFundamentalAlertsEnabled(c.env.DB, uid),
+      ]);
+      return c.json({ ok: true, config: { ...rowToConfig(updated), fundamentalAlerts } });
     } catch (e) {
       if (isMissingTableError(e)) return c.json({ ok: false, error: "alert_storage_unavailable" }, 503);
       throw e;

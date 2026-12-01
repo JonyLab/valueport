@@ -18,12 +18,14 @@ import { aiErrorText } from "/shared/ai-common.js";
 import { METRICS, metricSeries } from "/shared/metric-spark.js";
 import { holdingFor, driftText } from "/shared/holding.js";
 import { showToast, confirmDialog } from "/shared/ui-toast.js";
-import { ri, setNum, mountStockLogo } from "/shared/dom.js";
+import { el, ri, setNum, mountStockLogo } from "/shared/dom.js";
 import { LOCAL_KEYS, SESSION_KEYS, boardCacheKey, pfCacheKey } from "/shared/storage-keys.js";
 import { fmtBig, fmtPx, niceStep, fdSeries, fdMoney, fdLast, fdDerive, fdBarLine, fdBars, fdLineChart, fdSpark, fdRange, fdChartWrap, aiSparkEl as _aiSparkEl, financialsTable } from "/shared/board/charts.js";
 import { mountAiSettings } from "/shared/board/ai-settings.js";
 import { mountAlertSettings } from "/shared/board/alert-settings.js";
 import { renderSecEarningsPanel } from "/shared/board/sec-earnings-ui.js";
+import { openCalibrationModal, renderRevisionHistory } from "/shared/board/calibration-ui.js";
+import { formatFundamentalAnomaly, formatFundamentalReason } from "/shared/fundamental-tracking.js";
 
 applyI18n(); // 静态文案先按当前语言渲染
 // 标的 logo：先放首字母占位，/api/logo 图片加载成功再替换；失败（404 / 网络）保留首字母
@@ -161,8 +163,10 @@ function addChart(cfg) {
   const logoEl = document.createElement("span"); logoEl.className = "ci-logo"; logoEl.setAttribute("aria-hidden", "true");
   const nameEl = document.createElement("span"); nameEl.className = "ci-name";
   const codeEl = document.createElement("span"); codeEl.className = "ci-code";
+  const fundBadgeEl = document.createElement("span"); fundBadgeEl.className = "ci-fund-badge"; fundBadgeEl.hidden = true;
+  const codeRow = document.createElement("span"); codeRow.append(codeEl, fundBadgeEl);
   const idText = document.createElement("span"); idText.className = "ci-idtext";
-  idText.append(nameEl, codeEl);
+  idText.append(nameEl, codeRow);
   idRow.append(logoEl, idText);
   const verdict = document.createElement("p");
   verdict.className = "verdict v-fair";
@@ -172,7 +176,7 @@ function addChart(cfg) {
   gwrap.className = "chart-bar";
   const gauge = new Bar(gwrap);
   wrap.append(info, gwrap);
-  const item = { id: cfg.id || null, cfg: { ...cfg }, gauge, chartEl: wrap, verdictEl: verdict, nameEl, codeEl, logoEl, live: false, gotQuote: false };
+  const item = { id: cfg.id || null, cfg: { ...cfg }, gauge, chartEl: wrap, verdictEl: verdict, nameEl, codeEl, fundBadgeEl, logoEl, live: false, gotQuote: false };
   // 进详情（仅主人；访客只看列表）
   const openDetail = () => {
     const code = (item.cfg.ticker || "").toUpperCase();
@@ -462,9 +466,205 @@ function applyBoard(me, data, prices) {
   }
   rows.forEach((r) => addChart({ ...r, price: (prices && prices[r.symbol]) || 0 }));
   if (owner && !ownerInited) { ownerInited = true; initOwner(data.settings || {}); }
-  if (owner) setTimeout(fillReportDates, 1500); // 页面先画好，再在后台补「最新年报」做复核提醒
+  if (owner) {
+    setTimeout(fillReportDates, 1500); // 页面先画好，再在后台补「最新年报」做复核提醒
+    setTimeout(loadFundamentalTracking, 400); // 后台加载持久化基本面异动与可溯源新闻提醒
+  }
   return true;
 }
+
+// ---------- 动态基本面跟踪：看板待办条 + 单卡片角标 ----------
+const fundamentalStates = new Map();
+let ftStripEl = null;
+let ftStripExpanded = false;
+
+function syncFundamentalBadges() {
+  for (const item of items) {
+    const b = item.fundBadgeEl;
+    if (!b) continue;
+    const st = item.id ? fundamentalStates.get(item.id) : null;
+    if (st && st.pendingReview) {
+      b.hidden = false;
+      b.className = `ci-fund-badge ${st.status}`;
+      b.replaceChildren(
+        ri(st.status === "review_needed" ? "alarm-warning-line" : "eye-line"),
+        document.createTextNode(st.status === "review_needed" ? t("ft_badge_review") : t("ft_badge_watch")),
+      );
+      b.title = [st.latestLabel, st.latestDate].filter(Boolean).join(" · ");
+    } else {
+      b.hidden = true;
+      b.replaceChildren();
+    }
+  }
+  renderFundamentalStrip();
+}
+
+function renderFundamentalStrip() {
+  if (!owner || !chartsEl?.parentNode) return;
+  const realItems = items.filter((i) => i.id && i.cfg.symbol);
+  if (!realItems.length) {
+    if (ftStripEl) { ftStripEl.remove(); ftStripEl = null; }
+    return;
+  }
+  const pending = realItems
+    .map((item) => ({ item, state: fundamentalStates.get(item.id) || null }))
+    .filter(({ state }) => state && state.pendingReview);
+
+  if (!ftStripEl) {
+    ftStripEl = el("section", "ft-strip");
+    chartsEl.parentNode.insertBefore(ftStripEl, chartsEl);
+  }
+  ftStripEl.replaceChildren();
+
+  const makeScanBtn = (cls = "btn sm ghost") => {
+    const scanBtn = el("button", cls);
+    scanBtn.type = "button";
+    scanBtn.append(ri("radar-line"), document.createTextNode(t("ft_scan_btn")));
+    scanBtn.addEventListener("click", async () => {
+      scanBtn.disabled = true;
+      scanBtn.replaceChildren(ri("loader-4-line"), document.createTextNode(t("ft_scanning")));
+      try {
+        const r = await fetch("/api/my/fundamentals/tracking/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+        const j = await r.json().catch(() => ({}));
+        if (r.ok && Array.isArray(j.states)) {
+          applyFundamentalStates(j.states);
+          showToast(t("al_fund_check_done", j.checked || 0, j.states.filter((s) => s.pendingReview).length), "ok");
+        } else {
+          showToast(j.error === "rate_limit" ? t("al_err_rate_limit") : t("st_failed"), "err");
+        }
+      } catch {
+        showToast(t("al_err_net"), "err");
+      } finally {
+        if (scanBtn.isConnected) {
+          scanBtn.disabled = false;
+          scanBtn.replaceChildren(ri("radar-line"), document.createTextNode(t("ft_scan_btn")));
+        }
+      }
+    });
+    return scanBtn;
+  };
+
+  if (!pending.length) {
+    ftStripEl.className = "ft-toolbar";
+    const lastAt = [...fundamentalStates.values()].reduce((acc, s) => (!acc || (s.lastCheckedAt && s.lastCheckedAt > acc) ? s.lastCheckedAt : acc), "");
+    const statusTxt = lastAt
+      ? (LANG === "zh" ? `基本面跟踪：已同步 · 最近巡检 ${lastAt.slice(0, 10)}` : `Fundamental tracker: up to date · last scan ${lastAt.slice(0, 10)}`)
+      : (LANG === "zh" ? "基本面跟踪：通过财报与可溯源新闻自动核对估值假设" : "Fundamental tracker: check filings & attributed news against your valuations");
+    ftStripEl.append(el("span", "ft-toolbar-txt", statusTxt), makeScanBtn("btn sm ghost"));
+    return;
+  }
+
+  const hasReview = pending.some(({ state }) => state.status === "review_needed");
+  ftStripEl.className = "ft-strip" + (hasReview ? " has-review" : "");
+
+  const head = el("div", "ft-strip-head");
+  const left = el("div", "ft-strip-l");
+  const ico = el("span", "ft-strip-ico"); ico.appendChild(ri("radar-line"));
+  const txt = el("div");
+  txt.append(el("div", "ft-strip-title", t("ft_strip_title", pending.length)), el("div", "ft-strip-sub", t("ft_strip_sub")));
+  left.append(ico, txt);
+
+  const acts = el("div", "ft-strip-acts");
+  const tog = el("button", "btn sm");
+  tog.type = "button";
+  tog.textContent = ftStripExpanded ? (LANG === "zh" ? "收起" : "Hide") : (LANG === "zh" ? "展开查看" : "View all");
+  tog.addEventListener("click", () => { ftStripExpanded = !ftStripExpanded; renderFundamentalStrip(); });
+  acts.append(makeScanBtn("btn sm ghost"), tog);
+  head.append(left, acts);
+  ftStripEl.appendChild(head);
+
+  const list = el("div", "ft-strip-list");
+  list.hidden = !ftStripExpanded;
+  for (const { item, state } of pending) {
+    const row = el("div", "ft-row");
+    const main = el("div", "ft-row-main");
+    const top = el("div", "ft-row-top");
+    const badge = el("span", `ci-fund-badge ${state.status}`, state.status === "review_needed" ? t("ft_badge_review") : t("ft_badge_watch"));
+    top.append(el("b", "", displayName(item) || item.cfg.ticker), el("span", "", (item.cfg.ticker || "").toUpperCase()), badge);
+    if (state.latestLabel || state.latestDate) {
+      top.appendChild(el("span", "ft-row-meta", [state.latestLabel, state.latestDate].filter(Boolean).join(" · ")));
+    }
+    const detail = state.anomalies?.[0]
+      ? formatFundamentalAnomaly(state.anomalies[0], LANG)
+      : state.newsSignals?.[0]
+        ? state.newsSignals[0].title
+        : state.reasons?.[0]
+          ? formatFundamentalReason(state.reasons[0], LANG)
+          : "";
+    main.append(top);
+    if (detail) main.appendChild(el("div", "ft-row-meta", detail));
+
+    const btns = el("div", "ft-row-btns");
+    const targetCard = selectedCard(item.cfg) || (item.cfg.valuations || [])[0] || null;
+    if (targetCard) {
+      const calBtn = el("button", "btn sm primary");
+      calBtn.type = "button";
+      calBtn.append(ri("equalizer-line"), document.createTextNode(t("cal_card_btn")));
+      calBtn.addEventListener("click", () => {
+        openCalibrationModal({
+          item,
+          card: targetCard,
+          ctx: valuationCtx(item),
+          loadFinancials,
+          verdictFn: (lo, hi) => verdictOf({ ...item.cfg, fairLow: lo, fairHigh: hi, ...(lo === hi ? { scenarioMode: "single" } : {}) }, VMSGS),
+          onApplied: (result) => {
+            Object.assign(item.cfg, result.change); item.id = result.id;
+            renderVerdict(item); item.gauge.set(item.cfg, false); renderOverview();
+            fundamentalStates.set(item.id, { ...state, pendingReview: false, acknowledgedKey: state.signalKey });
+            syncFundamentalBadges();
+          },
+        });
+      });
+      btns.appendChild(calBtn);
+    }
+    const inspectBtn = el("button", "btn sm");
+    inspectBtn.type = "button";
+    inspectBtn.textContent = t("ft_open_btn");
+    inspectBtn.addEventListener("click", () => {
+      const code = (item.cfg.ticker || "").toUpperCase();
+      if (!code) return;
+      history.pushState({}, "", "/b/" + encodeURIComponent(boardSlug) + "/" + encodeURIComponent(code));
+      showDetail(item, state.sourceKind === "sec" ? "sec" : "val");
+    });
+    const ackBtn = el("button", "btn sm ghost", t("ft_ack_btn"));
+    ackBtn.type = "button";
+    ackBtn.addEventListener("click", async () => {
+      await fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signalKey: state.signalKey }),
+      }).catch(() => {});
+      fundamentalStates.set(item.id, { ...state, pendingReview: false, acknowledgedKey: state.signalKey });
+      syncFundamentalBadges();
+    });
+    btns.append(inspectBtn, ackBtn);
+    row.append(main, btns);
+    list.appendChild(row);
+  }
+  ftStripEl.appendChild(list);
+}
+
+function applyFundamentalStates(list) {
+  fundamentalStates.clear();
+  for (const s of Array.isArray(list) ? list : []) {
+    if (s && s.itemId) fundamentalStates.set(s.itemId, s);
+  }
+  syncFundamentalBadges();
+}
+
+async function loadFundamentalTracking() {
+  if (!owner) return;
+  try {
+    const r = await fetch("/api/my/fundamentals/tracking", { cache: "no-store" });
+    if (!r.ok) return;
+    const j = await r.json().catch(() => null);
+    if (j && Array.isArray(j.states)) applyFundamentalStates(j.states);
+  } catch { /* best effort */ }
+}
+
+window.addEventListener("vp:fundamentals-updated", (e) => {
+  if (Array.isArray(e?.detail?.states)) applyFundamentalStates(e.detail.states);
+});
 
 async function init() {
   const m = location.pathname.match(/^\/b\/([^/]+)/);
@@ -1104,7 +1304,25 @@ function renderDetail(item, initialTab = "val") {
     const key = secKey();
     if (secLoadedKey === key) return;
     secLoadedKey = key;
-    renderSecEarningsPanel(item, panelOf("sec"), { onGoValuation: () => tabEls[0]?.click() });
+    const targetCard = selectedCard(item.cfg) || (item.cfg.valuations || [])[0] || null;
+    renderSecEarningsPanel(item, panelOf("sec"), {
+      onGoValuation: () => tabEls[0]?.click(),
+      onCalibrate: targetCard ? () => {
+        openCalibrationModal({
+          item,
+          card: targetCard,
+          ctx: valuationCtx(item),
+          loadFinancials,
+          verdictFn: (lo, hi) => verdictOf({ ...item.cfg, fairLow: lo, fairHigh: hi, ...(lo === hi ? { scenarioMode: "single" } : {}) }, VMSGS),
+          onApplied: (result) => {
+            Object.assign(item.cfg, result.change); item.id = result.id;
+            syncFairUI(item, idBlock, false);
+            loadFundamentalTracking();
+            showDetail(item, "val");
+          },
+        });
+      } : null,
+    });
   };
   defs.forEach((d) => {
     const on = d.kind === initialTab;
@@ -1472,7 +1690,7 @@ function newValuationId() { return "v" + Date.now().toString(36) + Math.floor(Ma
 function valuationCtx(item) {
   const c = item.cfg, s = item.statics || {};
   const latest = (item._financials && item._financials.annual && item._financials.annual.latest) || {};
-  return { price: c.price || 0, epsTtm: parseFloat(s.epsTtm) || NaN, bps: parseFloat(s.bps) || NaN,
+  return { price: c.price || 0, currency: s.currency || "", epsTtm: parseFloat(s.epsTtm) || NaN, bps: parseFloat(s.bps) || NaN,
     shares: Number(s.totalShares) || 0, dividendYield: parseFloat(s.dividendYield) || NaN, mos: c.mos || 0, ext: c.ext || 0,
     revenue: Number.isFinite(latest.revenue) ? latest.revenue : undefined,
     netIncome: Number.isFinite(latest.netIncome) ? latest.netIncome : undefined,
@@ -1772,7 +1990,26 @@ function renderValuationPanel(item, panel, idBlock) {
     rev.title = LANG === "zh" ? "用最新财报检查当初的估值假设还成不成立" : "Check the assumptions against the latest reports";
     const revErr = document.createElement("div"); revErr.className = "vrev-err"; revErr.hidden = true;
     rev.addEventListener("click", () => runReview(card, rev, revErr));
-    actions.append(sel, rev, edit, del);
+    const calBtn = document.createElement("button"); calBtn.type = "button"; calBtn.className = "vcard-cal";
+    calBtn.replaceChildren(ri("equalizer-line"), document.createTextNode(t("cal_card_btn")));
+    calBtn.title = LANG === "zh" ? "结合最新财报与可溯源资讯试算并一键更新估值区间" : "Preview and apply calibration from latest reports & filings";
+    calBtn.addEventListener("click", () => {
+      openCalibrationModal({
+        item,
+        card,
+        ctx: valuationCtx(item),
+        loadFinancials,
+        verdictFn: (lo, hi) => verdictOf({ ...item.cfg, fairLow: lo, fairHigh: hi, ...(lo === hi ? { scenarioMode: "single" } : {}) }, VMSGS),
+        onOpenEditor: (cCard) => showEditor(cCard),
+        onApplied: (result) => {
+          Object.assign(item.cfg, result.change); item.id = result.id;
+          syncFairUI(item, idBlock, false);
+          loadFundamentalTracking();
+          showList();
+        },
+      });
+    });
+    actions.append(sel, calBtn, rev, edit, del);
     // 复核状态：上次什么时候、怎么看过；选中的卡到了该复核的时候，多一个「标记已复核」（看过、假设仍成立，不用改卡）
     const zh = LANG === "zh", lc = lastChecked(card), due = picked ? reviewReasonsFor(card, c.symbol) : null;
     const chk = document.createElement("div"); chk.className = "vcard-checked" + (due ? " due" : "");
@@ -1786,7 +2023,15 @@ function renderValuationPanel(item, panel, idBlock) {
       const mark = document.createElement("button"); mark.type = "button"; mark.className = "vcard-mark";
       mark.textContent = zh ? "标记已复核" : "Mark reviewed";
       mark.title = zh ? "看过了，假设仍成立，不需要改这张卡" : "Checked — the assumptions still hold, no edit needed";
-      mark.addEventListener("click", () => { card.reviewedAt = new Date().toISOString(); saveItem(item); renderOverview(); showList(); });
+      mark.addEventListener("click", () => {
+        card.reviewedAt = new Date().toISOString();
+        saveItem(item);
+        if (item.id > 0) {
+          fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/ack`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" })
+            .then(() => loadFundamentalTracking()).catch(() => {});
+        }
+        renderOverview(); showList();
+      });
       chk.appendChild(mark);
     }
     const details = document.createElement("details"); details.className = "vcard-details";
@@ -1795,6 +2040,8 @@ function renderValuationPanel(item, panel, idBlock) {
     details.append(detailLabel, sum, story, note);
     wrap.append(head, range, verd);
     if (sum.textContent || story.childElementCount || card.note) wrap.appendChild(details);
+    const histEl = renderRevisionHistory(card, { lang: LANG });
+    if (histEl) wrap.appendChild(histEl);
     if (lc) wrap.appendChild(chk);
     if (card.review) wrap.appendChild(reviewEl(card, model));
     wrap.append(revErr, actions);

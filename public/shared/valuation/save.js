@@ -1,4 +1,5 @@
 import { MODELS } from './index.js';
+import { cleanHistory, buildRevisionEntry, MAX_HISTORY_ENTRIES } from './calibrate.js';
 export function validValuationRange(value) {
   if (!Number.isFinite(value?.low) || !Number.isFinite(value?.high)) return false;
   const allowZero = MODELS.find(model => model.key === value.method)?.allowZero;
@@ -17,7 +18,13 @@ export function valuationChange(cfg, cardId, value, id = crypto.randomUUID(), at
   if (!validValuationRange(value)) throw new Error("Invalid valuation range");
   const cards = Array.isArray(cfg.valuations) ? cfg.valuations : [];
   if (cardId && !cards.some((card) => card.id === cardId)) throw new Error("Valuation no longer exists");
-  const nextCard = { ...(cardId ? cards.find((card) => card.id === cardId) : {}), ...value, id: cardId || id, updatedAt: at };
+  const prevCard = cardId ? cards.find((card) => card.id === cardId) : null;
+  const cleanValue = { ...value };
+  delete cleanValue.calibrationMeta;
+  const prevHistory = cleanHistory(prevCard?.history);
+  const rev = prevCard ? buildRevisionEntry({ prevCard, nextValue: value, at }) : null;
+  const history = rev ? [rev, ...prevHistory].slice(0, MAX_HISTORY_ENTRIES) : prevHistory;
+  const nextCard = { ...(prevCard || {}), ...cleanValue, id: cardId || id, updatedAt: at, ...(history.length ? { history } : {}) };
   delete nextCard.review; delete nextCard.reviewedAt;
   const valuations = cardId ? cards.map((card) => card.id === cardId ? nextCard : card) : [...cards, nextCard];
   const usable = usableValuationRange(value);
