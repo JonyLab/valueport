@@ -128,16 +128,35 @@ export function buildRevisionEntry({ prevCard, nextValue, at = new Date().toISOS
 
 // ── Grounded Parameter Calibration Engine ────────────────────────────────────
 
-function annualSeries(financials, kind, field) {
-  return (financials?.[kind]?.find((a) => a.field === field)?.values || [])
+function normCur(cur) {
+  const s = typeof cur === "string" ? cur.trim().toUpperCase() : "";
+  return s === "RMB" ? "CNY" : s;
+}
+
+function currencyCompatible(acctCurrency, expectedCurrency) {
+  const exp = normCur(expectedCurrency);
+  const got = normCur(acctCurrency);
+  if (!exp || !got) return true;
+  return exp === got;
+}
+
+function annualSeries(financials, kind, field, expectedCurrency = "") {
+  const acct = financials?.[kind]?.find((a) => a.field === field);
+  if (!acct || !currencyCompatible(acct.currency, expectedCurrency)) return [];
+  return (acct.values || [])
     .filter((v) => isFin(v?.value) && Number.isInteger(v.year))
     .slice()
     .sort((a, b) => a.year - b.year);
 }
 
-function latestAnnualValue(financials, kind, field) {
-  const s = annualSeries(financials, kind, field);
+function latestAnnualValue(financials, kind, field, expectedCurrency = "") {
+  const s = annualSeries(financials, kind, field, expectedCurrency);
   return s.length ? s[s.length - 1] : null;
+}
+
+function hasCurrencyMismatch(financials, kind, field, expectedCurrency) {
+  const acct = financials?.[kind]?.find((a) => a.field === field);
+  return Boolean(acct && acct.currency && expectedCurrency && !currencyCompatible(acct.currency, expectedCurrency));
 }
 
 function cagr3y(series) {
@@ -154,21 +173,35 @@ function cagr3y(series) {
 
 function secAnnualMetric(secData, key, expectedCurrency) {
   if (!secData || secData.status !== "ok" || !Array.isArray(secData.metrics)) return null;
-  const m = secData.metrics.find((x) => x && x.key === key && x.current && isFin(x.current.value));
+  const m = secData.metrics.find((x) => x && x.key === key);
   if (!m) return null;
+  const expCur = normCur(expectedCurrency);
+  const unit = m.unit || m.current?.unit || "";
   // Never mix SEC USD figures into a non-USD financial model (e.g. CNY/HKD ADR).
-  if (expectedCurrency && m.unit && m.unit !== "USD/shares" && m.unit !== expectedCurrency) return null;
-  if (expectedCurrency && m.unit === "USD/shares" && expectedCurrency !== "USD") return null;
-  if (m.current.periodKind !== "annual" && m.current.periodKind !== "instant") return null;
-  const year = Number((m.current.end || "").slice(0, 4)) || null;
+  if (expCur && unit && unit !== "USD/shares" && normCur(unit) !== expCur) return null;
+  if (expCur && unit === "USD/shares" && expCur !== "USD") return null;
+
+  // Prefer explicit latestAnnual (from 10-K/20-F even during Q1-Q3 10-Q seasons),
+  // falling back to current when current itself is annual or instant (cash/debt).
+  const curType = m.current?.periodType || m.periodType || "";
+  const obs = (m.latestAnnual && isFin(m.latestAnnual.value))
+    ? m.latestAnnual
+    : (m.current && isFin(m.current.value) && (curType === "annual" || curType === "instant"))
+      ? m.current
+      : null;
+  if (!obs) return null;
+  const year = Number((obs.end || "").slice(0, 4)) || null;
+  const yoyPct = obs === m.latestAnnual
+    ? (isFin(obs.yoyPct) ? obs.yoyPct : (curType === "annual" && isFin(m.derived?.yoyPct) ? m.derived.yoyPct : null))
+    : (isFin(m.derived?.yoyPct) ? m.derived.yoyPct : null);
   return {
-    value: m.current.value,
+    value: obs.value,
     year,
-    period: `${m.current.form || "SEC"} · ${m.current.end || m.current.filed || ""}`,
-    source: `SEC ${m.current.form || "EDGAR"}`,
-    filingUrl: m.current.filingUrl || "",
-    filed: m.current.filed || "",
-    yoyPct: isFin(m.derived?.yoyPct) ? m.derived.yoyPct : null,
+    period: `${obs.form || "SEC"} · ${obs.end || obs.filed || ""}`,
+    source: `SEC ${obs.form || "EDGAR"}`,
+    filingUrl: obs.filingUrl || "",
+    filed: obs.filed || "",
+    yoyPct,
   };
 }
 
@@ -197,10 +230,14 @@ function relDiff(before, after) {
 }
 
 // Gently nudge a dual or single forward assumption toward realized performance (50% damped).
-function dampedAssumption(currentVal, realizedVal, { min = -30, max = 80 } = {}) {
+function dampedAssumption(currentVal, realizedVal, { min = -30, max = 80, singleMode = false } = {}) {
   const clamp = (x) => Math.max(min, Math.min(max, round1(x)));
   if (currentVal && typeof currentVal === "object") {
     const c = isFin(currentVal.c) ? currentVal.c : null;
+    if (singleMode) {
+      if (c === null) return null;
+      return { c: clamp(c + (realizedVal - c) * 0.5), o: currentVal.o };
+    }
     const o = isFin(currentVal.o) ? currentVal.o : null;
     if (c === null || o === null) return null;
     const mid = (c + o) / 2;
@@ -246,13 +283,20 @@ export function proposeValuationCalibration({
   const fields = modeFields(model, card.inputs._mode || model.defaultMode, card.inputs);
   const singleMode = card.scenarioMode === "single";
 
+  // Currency-matched series for monetary baselines; dimensionless series (growth/margins) are currency-invariant.
+  const revSeriesBase = annualSeries(annualFinancials, "IS", "OperatingRevenue", expectedCur);
+  const niSeriesBase = annualSeries(annualFinancials, "IS", "NetProfit", expectedCur);
+  const fcfSeriesBase = annualSeries(annualFinancials, "CF", "NetFreeCashFlow", expectedCur);
   const revSeries = annualSeries(annualFinancials, "IS", "OperatingRevenue");
   const niSeries = annualSeries(annualFinancials, "IS", "NetProfit");
   const oiSeries = annualSeries(annualFinancials, "IS", "OperatingIncome");
   const fcfSeries = annualSeries(annualFinancials, "CF", "NetFreeCashFlow");
-  const cashLatest = latestAnnualValue(annualFinancials, "BS", "CashAndCashEquivalents");
-  const stDebt = latestAnnualValue(annualFinancials, "BS", "ShortTermBorrowings");
-  const ltDebt = latestAnnualValue(annualFinancials, "BS", "LongTermBorrowings");
+  const cashLatest = latestAnnualValue(annualFinancials, "BS", "CashAndCashEquivalents", expectedCur);
+  const stDebt = latestAnnualValue(annualFinancials, "BS", "ShortTermBorrowings", expectedCur);
+  const ltDebt = latestAnnualValue(annualFinancials, "BS", "LongTermBorrowings", expectedCur);
+  const bsCurrencyMismatch = hasCurrencyMismatch(annualFinancials, "BS", "NetDebt", expectedCur)
+    || hasCurrencyMismatch(annualFinancials, "BS", "CashAndCashEquivalents", expectedCur)
+    || hasCurrencyMismatch(annualFinancials, "IS", "OperatingRevenue", expectedCur);
   const finNetDebt = cashLatest && (stDebt || ltDebt)
     ? {
       year: cashLatest.year,
@@ -260,7 +304,7 @@ export function proposeValuationCalibration({
         + (ltDebt?.year === cashLatest.year ? ltDebt.value : 0)
         - cashLatest.value,
     }
-    : (isFin(ctx.netDebt) ? { year: revSeries.at(-1)?.year || new Date().getUTCFullYear(), value: ctx.netDebt } : null);
+    : (!bsCurrencyMismatch && isFin(ctx.netDebt) ? { year: revSeriesBase.at(-1)?.year || new Date().getUTCFullYear(), value: ctx.netDebt } : null);
 
   const secCash = secAnnualMetric(secData, "cash", expectedCur);
   const secDebt = secAnnualMetric(secData, "debt", expectedCur);
@@ -291,11 +335,11 @@ export function proposeValuationCalibration({
     if (field.col === "single") {
       let cand = null;
       if (field.meta === "revenue") {
-        cand = pickBestBaseline(secAnnualMetric(secData, "revenue", expectedCur), revSeries.at(-1), finSource, lang);
+        cand = pickBestBaseline(secAnnualMetric(secData, "revenue", expectedCur), revSeriesBase.at(-1), finSource, lang);
       } else if (field.meta === "netIncome") {
-        cand = pickBestBaseline(secAnnualMetric(secData, "netIncome", expectedCur), niSeries.at(-1), finSource, lang);
+        cand = pickBestBaseline(secAnnualMetric(secData, "netIncome", expectedCur), niSeriesBase.at(-1), finSource, lang);
       } else if (field.meta === "fcf") {
-        cand = pickBestBaseline(secAnnualMetric(secData, "fcf", expectedCur), fcfSeries.at(-1), finSource, lang);
+        cand = pickBestBaseline(secAnnualMetric(secData, "fcf", expectedCur), fcfSeriesBase.at(-1), finSource, lang);
       } else if (field.meta === "netDebt") {
         cand = pickBestBaseline(secNetDebt, finNetDebt, finSource, lang);
       } else if (field.meta === "eps") {
@@ -387,9 +431,9 @@ export function proposeValuationCalibration({
       const isMargin = field.meta === "opMargin" || field.meta === "netMargin";
       const minGap = isMargin ? 2 : 3;
       if (Math.abs(realized.value - midCur) < minGap) continue;
-      const nudged = dampedAssumption(curVal, realized.value, isMargin ? { min: 1, max: 75 } : { min: -15, max: 50 });
+      const nudged = dampedAssumption(curVal, realized.value, { ...(isMargin ? { min: 1, max: 75 } : { min: -15, max: 50 }), singleMode });
       if (!nudged) continue;
-      const proposed = singleMode ? { c: nudged.c, o: curVal.o } : nudged;
+      const proposed = nudged;
       proposals.push({
         k: field.k,
         meta: field.meta || "",

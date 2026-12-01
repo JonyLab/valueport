@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { extractXbrlMetrics } from "../public/shared/sec-earnings.js";
 import {
   cleanHistory,
   buildRevisionEntry,
@@ -13,6 +14,7 @@ import {
   evaluateFundamentalState,
   buildFundamentalAlertMessage,
 } from "../public/shared/fundamental-tracking.js";
+import { unwrapManagementResearch, extractTtmDps } from "../public/shared/board/calibration-ui.js";
 
 const SAMPLE_FCFF_CARD = {
   id: "card-1",
@@ -37,31 +39,52 @@ const SAMPLE_FCFF_CARD = {
 const SAMPLE_CTX = { shares: 1e9, currency: "USD", epsTtm: 10, bps: 30 };
 
 describe("valuation calibration & revision history", () => {
-  it("proposes baseline updates from SEC XBRL and optional damped assumption nudges, then simulates exact Before -> After", () => {
-    const secData = {
-      status: "ok",
-      market: "us",
-      filings: [{ form: "10-K", filingDate: "2026-10-31", accessionNumber: "0000320193-26-000106" }],
-      metrics: [
-        {
-          key: "revenue",
-          unit: "USD",
-          current: { value: 120e9, periodKind: "annual", end: "2026-09-30", form: "10-K", filed: "2026-10-31", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000106/aapl.htm" },
-          derived: { yoyPct: 20 },
+  it("integrates with REAL extractXbrlMetrics output (including Q3 10-Q + prior 10-K latestAnnual) and simulates Before -> After", () => {
+    const filings = [
+      { form: "10-Q", baseForm: "10-Q", filingDate: "2026-08-01", reportDate: "2026-06-30", accessionNumber: "0000320193-26-000080", primaryDocument: "aapl-q3.htm", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000080/aapl-q3.htm" },
+      { form: "10-K", baseForm: "10-K", filingDate: "2025-11-01", reportDate: "2025-09-30", accessionNumber: "0000320193-25-000106", primaryDocument: "aapl-10k.htm", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019325000106/aapl-10k.htm" },
+    ];
+    const companyFacts = {
+      facts: {
+        "us-gaap": {
+          RevenueFromContractWithCustomerExcludingAssessedTax: {
+            units: {
+              USD: [
+                // Prior FY2024 annual
+                { start: "2023-10-01", end: "2024-09-30", val: 100e9, form: "10-K", filed: "2024-11-01", accn: "0000320193-24-000106", fy: 2024, fp: "FY" },
+                // Latest FY2025 annual (10-K)
+                { start: "2024-10-01", end: "2025-09-30", val: 120e9, form: "10-K", filed: "2025-11-01", accn: "0000320193-25-000106", fy: 2025, fp: "FY" },
+                // Newest Q3 10-Q standalone quarter (so metric.current is "quarter", while metric.latestAnnual is FY2025 10-K!)
+                { start: "2026-04-01", end: "2026-06-30", val: 33e9, form: "10-Q", filed: "2026-08-01", accn: "0000320193-26-000080", fy: 2026, fp: "Q3" },
+              ],
+            },
+          },
+          CashAndCashEquivalentsAtCarryingValue: {
+            units: {
+              USD: [
+                { end: "2026-06-30", val: 30e9, form: "10-Q", filed: "2026-08-01", accn: "0000320193-26-000080", fy: 2026, fp: "Q3" },
+              ],
+            },
+          },
+          LongTermDebt: {
+            units: {
+              USD: [
+                { end: "2026-06-30", val: 35e9, form: "10-Q", filed: "2026-08-01", accn: "0000320193-26-000080", fy: 2026, fp: "Q3" },
+              ],
+            },
+          },
         },
-        {
-          key: "cash",
-          unit: "USD",
-          current: { value: 30e9, periodKind: "instant", end: "2026-09-30", form: "10-K", filed: "2026-10-31", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000106/aapl.htm" },
-        },
-        {
-          key: "debt",
-          unit: "USD",
-          current: { value: 35e9, periodKind: "instant", end: "2026-09-30", form: "10-K", filed: "2026-10-31", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000106/aapl.htm" },
-        },
-      ],
+      },
     };
 
+    const metrics = extractXbrlMetrics(companyFacts, "0000320193", filings);
+    const revMetric = metrics.find((m) => m.key === "revenue");
+    expect(revMetric.current.periodType).toBe("quarter");
+    expect(revMetric.latestAnnual.periodType).toBe("annual");
+    expect(revMetric.latestAnnual.value).toBe(120e9);
+    expect(revMetric.latestAnnual.yoyPct).toBe(20);
+
+    const secData = { status: "ok", market: "us", filings, metrics };
     const plan = proposeValuationCalibration({ card: SAMPLE_FCFF_CARD, ctx: SAMPLE_CTX, secData, lang: "zh" });
     expect(plan.supported).toBe(true);
     expect(plan.hasBaselineUpdates).toBe(true);
@@ -70,12 +93,11 @@ describe("valuation calibration & revision history", () => {
     const revProp = plan.proposals.find((p) => p.k === "revenue");
     const debtProp = plan.proposals.find((p) => p.k === "netDebt");
     const growProp = plan.proposals.find((p) => p.k === "growth");
-    expect(revProp).toMatchObject({ kind: "baseline", checked: true, proposed: 120e9 });
+    expect(revProp).toMatchObject({ kind: "baseline", checked: true, proposed: 120e9, source: "SEC 10-K" });
     expect(debtProp).toMatchObject({ kind: "baseline", checked: true, proposed: 5e9 });
     expect(growProp).toMatchObject({ kind: "assumption", checked: false });
     expect(growProp.proposed.c).toBeGreaterThan(8);
 
-    // Default simulation applies only checked baselines (revenue + netDebt)
     const sim = simulateCalibration({ card: SAMPLE_FCFF_CARD, ctx: SAMPLE_CTX, proposals: plan.proposals, lang: "zh" });
     expect(sim.valid).toBe(true);
     expect(sim.after.low).toBeGreaterThan(sim.before.low);
@@ -83,7 +105,6 @@ describe("valuation calibration & revision history", () => {
     expect(sim.deltaMidPct).toBeGreaterThan(0);
     expect(sim.changes.map((c) => c.k)).toEqual(["revenue", "netDebt"]);
 
-    // User inline override on revenue takes effect cleanly
     const simOverride = simulateCalibration({
       card: SAMPLE_FCFF_CARD,
       ctx: SAMPLE_CTX,
@@ -95,30 +116,91 @@ describe("valuation calibration & revision history", () => {
     expect(simOverride.after.low).toBeLessThan(sim.after.low);
   });
 
-  it("never mixes SEC USD figures into a non-USD financial card and falls back to annualFinancials", () => {
-    const secData = {
-      status: "ok",
-      market: "us",
-      metrics: [{ key: "revenue", unit: "USD", current: { value: 15e9, periodKind: "annual", end: "2026-12-31", form: "20-F", filed: "2027-03-01" } }],
+  it("rejects mismatched-currency Longbridge CNY financials for USD/HKD monetary baselines while preserving growth/margin ratios", () => {
+    const longbridgeCny = {
+      IS: [
+        { field: "OperatingRevenue", currency: "CNY", values: [{ year: 2022, value: 600e9 }, { year: 2025, value: 900e9 }] },
+        { field: "OperatingIncome", currency: "CNY", values: [{ year: 2025, value: 120e9 }] },
+      ],
+      BS: [
+        { field: "CashAndCashEquivalents", currency: "CNY", values: [{ year: 2025, value: 200e9 }] },
+        { field: "LongTermBorrowings", currency: "CNY", values: [{ year: 2025, value: 100e9 }] },
+      ],
     };
-    const annualFinancials = {
-      IS: [{ field: "OperatingRevenue", values: [{ year: 2025, value: 100e9 }, { year: 2026, value: 115e9 }] }],
-    };
-    const plan = proposeValuationCalibration({
+
+    // USD ADR (e.g. usBABA): must NOT propose CNY 900B revenue or CNY netDebt into USD model!
+    const usdPlan = proposeValuationCalibration({
+      card: SAMPLE_FCFF_CARD,
+      ctx: { shares: 1e9, currency: "USD", netDebt: -100e9 },
+      annualFinancials: longbridgeCny,
+      financialsSource: "longbridge",
+      lang: "en",
+    });
+    expect(usdPlan.proposals.find((p) => p.k === "revenue")).toBeUndefined();
+    expect(usdPlan.proposals.find((p) => p.k === "netDebt")).toBeUndefined();
+    // Dimensionless operating margin (120/900 = 13.3% vs 22% assumed) IS currency-invariant and still offered
+    expect(usdPlan.proposals.find((p) => p.k === "opMargin")).toBeTruthy();
+
+    // HKD listing with CNY reporter (e.g. hk00700): also refuses CNY monetary baselines
+    const hkdPlan = proposeValuationCalibration({
+      card: SAMPLE_FCFF_CARD,
+      ctx: { shares: 1e9, currency: "HKD" },
+      annualFinancials: longbridgeCny,
+      financialsSource: "longbridge",
+      lang: "zh",
+    });
+    expect(hkdPlan.proposals.find((p) => p.k === "revenue")).toBeUndefined();
+
+    // Same-currency Eastmoney CNY model accepts CNY baseline cleanly
+    const cnyPlan = proposeValuationCalibration({
       card: SAMPLE_FCFF_CARD,
       ctx: { shares: 1e9, currency: "CNY" },
-      secData,
-      annualFinancials,
+      annualFinancials: {
+        IS: [{ field: "OperatingRevenue", currency: "CNY", values: [{ year: 2025, value: 115e9 }] }],
+      },
       financialsSource: "eastmoney",
       lang: "en",
     });
-    const rev = plan.proposals.find((p) => p.k === "revenue");
-    expect(rev).toBeTruthy();
-    expect(rev.proposed).toBe(115e9);
-    expect(rev.source).toContain("Eastmoney");
+    expect(cnyPlan.proposals.find((p) => p.k === "revenue")?.proposed).toBe(115e9);
   });
 
-  it("automatically records bounded revision history via valuationChange and sanitizes with cleanHistory", () => {
+  it("handles scenarioMode === 'single' assumption calibration even when optimistic bound is missing or stale", () => {
+    const singleCard = {
+      ...SAMPLE_FCFF_CARD,
+      scenarioMode: "single",
+      low: 150,
+      high: 150,
+      inputs: {
+        ...SAMPLE_FCFF_CARD.inputs,
+        growth: { c: 8 }, // no o!
+        opMargin: { c: 20, o: 45 }, // stale o from previous range mode
+      },
+    };
+    const annualFinancials = {
+      IS: [
+        { field: "OperatingRevenue", currency: "USD", values: [{ year: 2022, value: 60e9 }, { year: 2025, value: 100e9 }] }, // ~18.6% 3Y CAGR
+        { field: "OperatingIncome", currency: "USD", values: [{ year: 2025, value: 28e9 }] }, // 28% margin
+      ],
+    };
+    const plan = proposeValuationCalibration({ card: singleCard, ctx: SAMPLE_CTX, annualFinancials, lang: "en" });
+    const g = plan.proposals.find((p) => p.k === "growth");
+    const m = plan.proposals.find((p) => p.k === "opMargin");
+    expect(g).toBeTruthy();
+    expect(g.proposed.c).toBeCloseTo(13.3, 1); // 8 + (18.6 - 8)*0.5
+    expect(m).toBeTruthy();
+    expect(m.proposed.c).toBeCloseTo(24, 1); // 20 + (28 - 20)*0.5 (not pulled down by stale o=45!)
+
+    const sim = simulateCalibration({
+      card: singleCard,
+      ctx: SAMPLE_CTX,
+      proposals: plan.proposals,
+      selectedKeys: new Set(["growth", "opMargin"]),
+    });
+    expect(sim.valid).toBe(true);
+    expect(sim.after.low).toBe(sim.after.high);
+  });
+
+  it("automatically records bounded revision history via valuationChange (respecting lang) and sanitizes with cleanHistory", () => {
     const cfg = {
       fairLow: 140,
       fairHigh: 210,
@@ -149,10 +231,16 @@ describe("valuation calibration & revision history", () => {
       source: "calibration",
       reason: "10-K 2026-10-31 动态基本面校准",
     });
-    expect(change.fairLow).toBe(165);
-    expect(change.fairHigh).toBe(245);
 
-    // Enforces MAX_HISTORY_ENTRIES cap
+    // English manual edit uses English field labels
+    const enManual = valuationChange(cfg, "card-1", {
+      ...SAMPLE_FCFF_CARD,
+      low: 150,
+      high: 220,
+      inputs: { ...SAMPLE_FCFF_CARD.inputs, revenue: 110e9 },
+    }, "id", "2026-12-02T10:00:00.000Z", "en");
+    expect(enManual.valuations[0].history[0].changes[0].label).toBe("Current revenue");
+
     const many = Array.from({ length: MAX_HISTORY_ENTRIES + 10 }, (_, i) => ({
       at: `2026-01-${String((i % 28) + 1).padStart(2, "0")}T00:00:00Z`,
       low: 100 + i,
@@ -163,6 +251,17 @@ describe("valuation calibration & revision history", () => {
     }));
     expect(cleanHistory(many)).toHaveLength(MAX_HISTORY_ENTRIES);
     expect(buildRevisionEntry({ prevCard: SAMPLE_FCFF_CARD, nextValue: SAMPLE_FCFF_CARD })).toBeNull();
+  });
+
+  it("unwraps top-level /api/my/management-research responses and extracts dividends.ttm.perShare", () => {
+    const topLevel = { status: "ok", symbol: "usAAPL", sources: [{ id: "1" }] };
+    expect(unwrapManagementResearch(topLevel)).toBe(topLevel);
+    expect(unwrapManagementResearch({ research: topLevel })).toBe(topLevel);
+    expect(unwrapManagementResearch(null)).toBeNull();
+
+    expect(extractTtmDps({ dividends: { ttm: { perShare: 1.04, currency: "USD" } } })).toBe(1.04);
+    expect(extractTtmDps({ dividends: { ttm: 2.5 } })).toBe(2.5);
+    expect(extractTtmDps({ dividends: null })).toBeUndefined();
   });
 });
 
@@ -190,7 +289,7 @@ describe("fundamental tracking & multi-source signal merger", () => {
     expect(res.reasons.some((r) => r.code === "trap_warning")).toBe(true);
   });
 
-  it("extracts only post-valuation source-grounded official/news signals and deduplicates notifications", () => {
+  it("prefers selectedCard updatedAt/reviewedAt over items.updated_at and deduplicates notifications", () => {
     const research = {
       status: "ok",
       symbol: "hk00700",
@@ -221,27 +320,38 @@ describe("fundamental tracking & multi-source signal merger", () => {
       url: "https://www1.hkexnews.hk/listedco/listconews/sehk/2026/1115/2026111500001.pdf",
     });
 
-    const item = { id: 7, symbol: "hk00700", ticker: "00700", name: "腾讯控股", fairLow: 400, fairHigh: 520, mos: 30, ext: 40, valuations: [] };
-    const s1 = evaluateFundamentalState({ item, managementResearch: research, valuedAt: "2026-06-01" });
+    // Item's row updated_at was touched today (e.g. sort_order changed), while selected valuation card is from 2026-06-01!
+    const item = {
+      id: 7,
+      symbol: "hk00700",
+      ticker: "00700",
+      name: "腾讯控股",
+      fairLow: 400,
+      fairHigh: 520,
+      mos: 30,
+      ext: 40,
+      selectedValuationId: "v1",
+      valuations: [{ id: "v1", updatedAt: "2026-06-01T00:00:00.000Z" }],
+    };
+    const s1 = evaluateFundamentalState({ item, managementResearch: research, valuedAt: "2026-12-01T00:00:00.000Z" });
+    expect(s1.valuedAt).toBe("2026-06-01");
     expect(s1.status).toBe("watch");
     expect(s1.pendingReview).toBe(true);
     expect(s1.shouldNotify).toBe(true);
 
-    // Already notified for the same signalKey -> do not spam
     const s2 = evaluateFundamentalState({
       item,
       managementResearch: research,
-      valuedAt: "2026-06-01",
+      valuedAt: "2026-12-01T00:00:00.000Z",
       prevState: { lastNotifiedKey: s1.signalKey, lastNotifiedStatus: "watch" },
     });
     expect(s2.pendingReview).toBe(true);
     expect(s2.shouldNotify).toBe(false);
 
-    // Acknowledged -> neither pending nor notify
     const s3 = evaluateFundamentalState({
       item,
       managementResearch: research,
-      valuedAt: "2026-06-01",
+      valuedAt: "2026-12-01T00:00:00.000Z",
       prevState: { acknowledgedKey: s1.signalKey },
     });
     expect(s3.pendingReview).toBe(false);

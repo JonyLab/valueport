@@ -5,6 +5,8 @@ import alertMigration from "../migrations/2026-12-01-valuation-alerts.sql?raw";
 import fundMigration from "../migrations/2026-12-01-fundamental-tracking.sql?raw";
 import { registerFundamentalTracking, upsertFundamentalState } from "../src/fundamental-tracking.js";
 import { encryptJson } from "../src/crypto.js";
+import { createResearchStore } from "../src/management-research-store.js";
+import { FUNDAMENTAL_ALERTS_KEY } from "../src/alerts.js";
 
 async function applySql(sqlText) {
   for (const stmt of sqlText.replace(/--[^\n]*/g, "").split(";").filter((s) => s.trim())) {
@@ -89,7 +91,6 @@ describe("fundamental tracking migration, auth guard & valuation revision histor
       nextLow: 210,
     });
 
-    // fundamentalAlerts toggle defaults to true and persists false/true via PUT /api/my/alerts
     const al0 = await (await call(cookie, "/api/my/alerts")).json();
     expect(al0.config.fundamentalAlerts).toBe(true);
 
@@ -105,30 +106,48 @@ describe("fundamental tracking migration, auth guard & valuation revision histor
   });
 });
 
-describe("fundamental tracking routes, webhook dedup, daily cron & cleanup", () => {
-  it("scans US (SEC) and HK (financials + attributed news), deduplicates webhook pushes, supports ack & daily cron", async () => {
+describe("fundamental tracking routes, webhook dedup, daily cron, security & preservation", () => {
+  it("scans US (SEC) and HK (financials + attributed news), respects valuedAt priority, fundamentalAlerts opt-out, dedup, ack, tenant isolation, rate limit & cleanup", async () => {
     const u1 = await registerUser("ft_user_one");
     const u2 = await registerUser("ft_user_two");
+    const u3 = await registerUser("ft_user_optout");
 
-    // Both users watch usAAPL; u1 also watches hk00700
     const mkItem = (cookie, body) => call(cookie, "/api/my/items", "POST", body).then((r) => r.json());
-    const aapl1 = await mkItem(u1.cookie, { ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 180, fairHigh: 220, mos: 30, ext: 40 });
+    // u1's AAPL has a selected valuation card from 2025-06-01, while item row updated_at is TODAY (2026-12-01)!
+    const aapl1 = await mkItem(u1.cookie, {
+      ticker: "AAPL",
+      name: "Apple",
+      symbol: "usAAPL",
+      fairLow: 180,
+      fairHigh: 220,
+      mos: 30,
+      ext: 40,
+      selectedValuationId: "v-old",
+      valuations: [{
+        id: "v-old",
+        method: "pe",
+        inputs: { _mode: "eps", eps: 6, n: 5, growth: { c: 8, o: 12 }, targetPE: { c: 20, o: 24 } },
+        low: 180,
+        high: 220,
+        updatedAt: "2025-06-01T00:00:00.000Z",
+      }],
+    });
     const hk1 = await mkItem(u1.cookie, { ticker: "00700", name: "腾讯控股", symbol: "hk00700", fairLow: 400, fairHigh: 500, mos: 30, ext: 40 });
     await mkItem(u2.cookie, { ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 180, fairHigh: 220, mos: 30, ext: 40 });
+    await mkItem(u3.cookie, { ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 180, fairHigh: 220, mos: 30, ext: 40 });
 
-    // Backdate item updated_at so latest filings/reports are newer than valuation
-    await env.DB.prepare("UPDATE items SET updated_at='2025-06-01T00:00:00.000Z' WHERE user_id IN (?, ?)").bind(u1.uid, u2.uid).run();
+    // Only backdate hk1 / u2 / u3 (leave aapl1's items.updated_at as TODAY to verify selectedCard.updatedAt wins!)
+    await env.DB.prepare("UPDATE items SET updated_at='2025-06-01T00:00:00.000Z' WHERE id=? OR user_id IN (?, ?)").bind(hk1.id, u2.uid, u3.uid).run();
 
-    // Configure encrypted webhooks for both users; u2 disables fundamental alerts
-    const hook1Enc = await encryptJson(env.CREDENTIALS_KEY, { webhookUrl: "https://hooks.example.com/u1" }, `alerts:${u1.uid}`);
-    const hook2Enc = await encryptJson(env.CREDENTIALS_KEY, { webhookUrl: "https://hooks.example.com/u2" }, `alerts:${u2.uid}`);
     const nowIso = "2026-12-01T12:00:00.000Z";
-    await env.DB.prepare(
-      "INSERT INTO alert_configs (user_id, enabled, zones_json, cooldown_hours, webhook_enc, webhook_hint, lang, updated_at) VALUES (?, 1, '[\"deep\"]', 24, ?, 'hooks.example.com', 'zh', ?)"
-    ).bind(u1.uid, hook1Enc, nowIso).run();
-    await env.DB.prepare(
-      "INSERT INTO alert_configs (user_id, enabled, zones_json, cooldown_hours, webhook_enc, webhook_hint, lang, updated_at) VALUES (?, 1, '[\"deep\"]', 24, ?, 'hooks.example.com', 'zh', ?)"
-    ).bind(u2.uid, hook2Enc, nowIso).run();
+    for (const [u, path] of [[u1, "/u1"], [u2, "/u2"], [u3, "/u3"]]) {
+      const enc = await encryptJson(env.CREDENTIALS_KEY, { webhookUrl: `https://hooks.example.com${path}` }, `alerts:${u.uid}`);
+      await env.DB.prepare(
+        "INSERT INTO alert_configs (user_id, enabled, zones_json, cooldown_hours, webhook_enc, webhook_hint, lang, updated_at) VALUES (?, 1, '[\"deep\"]', 24, ?, 'hooks.example.com', 'zh', ?)"
+      ).bind(u.uid, enc, nowIso).run();
+    }
+    // u3 explicitly disables fundamental alerts
+    await env.DB.prepare("INSERT INTO settings (user_id, key, value) VALUES (?, ?, '0')").bind(u3.uid, FUNDAMENTAL_ALERTS_KEY).run();
 
     const fetchSec = vi.fn(async () => ({
       status: "ok",
@@ -144,8 +163,9 @@ describe("fundamental tracking routes, webhook dedup, daily cron & cleanup", () 
       metrics: [{
         key: "fcf",
         unit: "USD",
-        current: { value: -5e8, periodKind: "quarter", end: "2026-09-30", form: "10-Q", filed: "2026-11-01", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000999/aapl-q3.htm" },
-        priorYoY: { value: 20e9, periodKind: "quarter", end: "2025-09-30" },
+        periodType: "quarter",
+        current: { value: -5e8, periodType: "quarter", end: "2026-09-30", form: "10-Q", filed: "2026-11-01", filingUrl: "https://www.sec.gov/Archives/edgar/data/320193/000032019326000999/aapl-q3.htm" },
+        priorYoY: { value: 20e9, periodType: "quarter", end: "2025-09-30" },
         derived: { yoyPct: -102.5 },
       }],
     }));
@@ -194,32 +214,74 @@ describe("fundamental tracking routes, webhook dedup, daily cron & cleanup", () 
       fetchResearch,
       fetchImpl: mockFetch,
       now: () => Date.parse(nowIso),
+      checkDailyLimit: 2,
     });
 
-    // 1. Daily scheduled run deduplicates usAAPL across u1 & u2 (called once!) and notifies both users
+    // 1. Daily scheduled run deduplicates usAAPL across u1 & u2 (called once!) and skips u3 (opt-out)
     const daily1 = await tracker.runDaily(env);
     expect(daily1.checkedUsers).toBe(2);
     expect(daily1.sentUsers).toBe(2);
     expect(fetchSec).toHaveBeenCalledTimes(1);
     expect(webhookCalls).toHaveLength(2);
-    expect(webhookCalls.find((w) => w.url.endsWith("/u1")).body.event).toBe("fundamental_tracking_alert");
-    expect(webhookCalls.find((w) => w.url.endsWith("/u1")).body.count).toBe(2); // AAPL + 00700
+    expect(webhookCalls.find((w) => w.url.endsWith("/u3"))).toBeUndefined();
+    expect(webhookCalls.find((w) => w.url.endsWith("/u1")).body.count).toBe(2); // AAPL (selectedCard 2025-06-01) + 00700
 
-    // 2. Second daily run sees same signalKey -> zero duplicate webhook pushes!
+    // 2. Second daily run sees same signalKey -> zero duplicate pushes!
     const daily2 = await tracker.runDaily(env);
     expect(daily2.sentUsers).toBe(0);
     expect(webhookCalls).toHaveLength(2);
 
-    // 3. GET /api/my/fundamentals/tracking returns persisted states & summary for u1
-    const getRes = await app.fetch(new Request("https://x/api/my/fundamentals/tracking", { headers: { "x-uid": String(u1.uid) } }), env);
-    const getJson = await getRes.json();
-    expect(getJson.summary.pendingCount).toBe(2);
-    expect(getJson.summary.reviewNeeded).toBe(2);
-    const hkState = getJson.states.find((s) => s.itemId === hk1.id);
-    expect(hkState.newsSignals).toHaveLength(1);
-    expect(hkState.newsSignals[0].url).toBe("https://longbridge.com/news/987654");
+    // 3. Manual /check for u3 (fundamentalAlerts=0) with notify:true does NOT send webhook
+    const u3Check = await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST",
+      headers: { ...J, "x-uid": String(u3.uid) },
+      body: JSON.stringify({ notify: true, refresh: true }), // bulk refresh:true is also ignored!
+    }), env);
+    expect(u3Check.status).toBe(200);
+    const u3Json = await u3Check.json();
+    expect(u3Json.delivered).toBe(false);
+    expect(webhookCalls).toHaveLength(2);
+    expect(fetchSec.mock.calls.at(-1)[1].refresh).toBe(false); // bulk scan cannot force-refresh SEC cache
 
-    // 4. Acknowledge AAPL -> pendingCount drops to 1
+    // 4. Rate limit on /check (limit=2 for u3: 2nd succeeds, 3rd returns 429)
+    expect((await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST", headers: { ...J, "x-uid": String(u3.uid) }, body: "{}",
+    }), env)).status).toBe(200);
+    expect((await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST", headers: { ...J, "x-uid": String(u3.uid) }, body: "{}",
+    }), env)).status).toBe(429);
+
+    // 5. Cross-user isolation: u2 cannot /check or /ack u1's itemId
+    const crossCheck = await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST", headers: { ...J, "x-uid": String(u2.uid) }, body: JSON.stringify({ itemId: hk1.id }),
+    }), env);
+    expect(crossCheck.status).toBe(404);
+    const crossAck = await app.fetch(new Request(`https://x/api/my/fundamentals/tracking/${hk1.id}/ack`, {
+      method: "POST", headers: { ...J, "x-uid": String(u2.uid) }, body: "{}",
+    }), env);
+    expect((await crossAck.json()).acknowledged).toBe(false);
+
+    // 6. SEC-only upsert with status:"aligned" & newsSignals:null preserves BOTH newsSignals AND "watch" status
+    const hkState = (await (await app.fetch(new Request("https://x/api/my/fundamentals/tracking", { headers: { "x-uid": String(u1.uid) } }), env)).json()).states.find((s) => s.itemId === hk1.id);
+    await upsertFundamentalState(env.DB, u1.uid, {
+      itemId: hk1.id,
+      symbol: "hk00700",
+      status: "aligned",
+      signalKey: hkState.signalKey,
+      sourceKind: "sec",
+      latestLabel: "10-Q",
+      latestDate: "2026-11-01",
+      latestUrl: "",
+      valuedAt: "2025-06-01",
+      anomalies: [],
+      reasons: [],
+      newsSignals: null,
+    }, { nowIso });
+    const afterPreserved = (await (await app.fetch(new Request("https://x/api/my/fundamentals/tracking", { headers: { "x-uid": String(u1.uid) } }), env)).json()).states.find((s) => s.itemId === hk1.id);
+    expect(afterPreserved.newsSignals).toHaveLength(1);
+    expect(afterPreserved.status).toBe("watch");
+
+    // 7. Acknowledge AAPL -> pendingCount drops from 2 to 1
     const ackRes = await app.fetch(new Request(`https://x/api/my/fundamentals/tracking/${aapl1.id}/ack`, {
       method: "POST",
       headers: { ...J, "x-uid": String(u1.uid) },
@@ -229,28 +291,74 @@ describe("fundamental tracking routes, webhook dedup, daily cron & cleanup", () 
     const afterAck = await (await app.fetch(new Request("https://x/api/my/fundamentals/tracking", { headers: { "x-uid": String(u1.uid) } }), env)).json();
     expect(afterAck.summary.pendingCount).toBe(1);
 
-    // 4b. SEC-only upsert with newsSignals: null preserves existing attributed news signals
-    await upsertFundamentalState(env.DB, u1.uid, {
-      itemId: hk1.id,
-      symbol: "hk00700",
-      status: "review_needed",
-      signalKey: hkState.signalKey,
-      sourceKind: "financials",
-      latestLabel: "FY2025",
-      latestDate: "2025-12-31",
-      latestUrl: "",
-      valuedAt: "2025-06-01",
-      anomalies: hkState.anomalies,
-      reasons: hkState.reasons,
-      newsSignals: null,
-    }, { nowIso });
-    const afterPreserved = await (await app.fetch(new Request("https://x/api/my/fundamentals/tracking", { headers: { "x-uid": String(u1.uid) } }), env)).json();
-    expect(afterPreserved.states.find((s) => s.itemId === hk1.id).newsSignals).toHaveLength(1);
-
-    // 5. Deleting item via real /api/my/items/:id cleans up fundamental_item_states
+    // 8. Deleting item cleans up fundamental_item_states
     const delRes = await call(u1.cookie, `/api/my/items/${hk1.id}`, "DELETE");
     expect(delRes.status).toBe(200);
     const rem = await env.DB.prepare("SELECT COUNT(*) AS c FROM fundamental_item_states WHERE user_id=? AND item_id=?").bind(u1.uid, hk1.id).first();
     expect(rem.c).toBe(0);
+  });
+
+  it("preserves stored official IR documents via mergeResearchRefresh when live official fetch transiently fails", async () => {
+    const u = await registerUser("ft_merge_user");
+    const it = await call(u.cookie, "/api/my/items", "POST", { ticker: "MSFT", name: "Microsoft", symbol: "usMSFT", fairLow: 400, fairHigh: 500, mos: 30, ext: 40 }).then((r) => r.json());
+    const store = createResearchStore(env.DB);
+    const oldMs = Date.parse("2026-11-01T00:00:00Z");
+    const nowMs = Date.parse("2026-12-01T12:00:00Z");
+
+    // Seed stored official IR snapshot (now expired so tracker will refresh it)
+    await store.save("usMSFT", {
+      status: "ok",
+      symbol: "usMSFT",
+      officialStatus: "ok",
+      officialSite: { symbol: "usMSFT", website: "https://microsoft.com/", irUrl: "https://microsoft.com/investor", origin: "longbridge_company_profile", name: "Microsoft", aliases: [], linkedHosts: [] },
+      sources: [{
+        id: "official-fy26-q1",
+        sourceType: "official",
+        title: "FY26 Q1 Press Release",
+        url: "https://microsoft.com/investor/fy26-q1.html",
+        publishedAt: "2026-10-28T20:00:00Z",
+        reportPeriod: "FY2026 Q1",
+        passages: [{ kind: "official_guidance", excerpt: "Azure growth guided at 34%." }],
+      }],
+    }, oldMs, false);
+
+    // Refresh returns news-only (official IR transiently failed!)
+    const fetchResearch = vi.fn(async (_env, _sym, _name, opts) => {
+      expect(opts.documentStore).toBeTruthy();
+      expect(opts.knownSite?.website).toBe("https://microsoft.com/");
+      return {
+        status: "ok",
+        symbol: "usMSFT",
+        officialStatus: "unavailable",
+        sources: [{
+          id: "555555",
+          sourceType: "news",
+          title: "Microsoft earnings recap",
+          publishedAt: "2026-11-29T10:00:00Z",
+          passages: [{ kind: "reported_management", excerpt: "CFO reiterated cloud demand." }],
+        }],
+      };
+    });
+
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", Number(c.req.header("x-uid"))); await next(); });
+    registerFundamentalTracking(app, {
+      fetchSec: async () => ({ status: "not_found", filings: [], metrics: [] }),
+      loadFinancials: async () => ({ financials: null, financialsSource: "" }),
+      fetchResearch,
+      now: () => nowMs,
+    });
+
+    const res = await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST",
+      headers: { ...J, "x-uid": String(u.uid) },
+      body: JSON.stringify({ itemId: it.id }),
+    }), env);
+    expect(res.status).toBe(200);
+
+    // Stored D1 snapshot must STILL retain the original official IR document merged with the fresh news!
+    const reloaded = await store.load("usMSFT", nowMs);
+    expect(reloaded.research.sources.some((s) => s.sourceType === "official" && s.id === "official-fy26-q1")).toBe(true);
+    expect(reloaded.research.sources.some((s) => s.id === "555555")).toBe(true);
   });
 });

@@ -11,6 +11,20 @@ import { fmtPx } from "./charts.js";
 
 const SAFE_URL_RX = /^https:\/\/[^\s"'<>]+$/;
 
+// /api/my/management-research returns the research object at top level ({ status, sources, ... }).
+export function unwrapManagementResearch(json) {
+  if (!json || typeof json !== "object") return null;
+  return json.research && typeof json.research === "object" ? json.research : json;
+}
+
+// /api/financials returns dividends.ttm as { perShare, ... } (or numeric in legacy mocks).
+export function extractTtmDps(annual) {
+  const ttm = annual?.dividends?.ttm;
+  if (typeof ttm === "number" && Number.isFinite(ttm)) return ttm;
+  if (ttm && typeof ttm.perShare === "number" && Number.isFinite(ttm.perShare)) return ttm.perShare;
+  return undefined;
+}
+
 function fmtMoneyOrNum(val, { money = false, unit = "" } = {}) {
   if (typeof val !== "number" || !Number.isFinite(val)) return "—";
   if (money) {
@@ -181,20 +195,21 @@ export function openCalibrationModal({
       : Promise.resolve(null),
     symbol
       ? fetch(`/api/my/management-research?symbol=${encodeURIComponent(symbol)}&name=${encodeURIComponent(item.cfg.name || "")}`, { credentials: "same-origin" })
-        .then((r) => r.ok ? r.json() : null).then((j) => j?.research || null).catch(() => null)
+        .then((r) => r.ok ? r.json() : null).then(unwrapManagementResearch).catch(() => null)
       : Promise.resolve(null),
   ];
 
   Promise.all(reqs).then(([annual, secData, mgmtResearch]) => {
     if (closed) return;
     const latestAnnual = annual?.latest || {};
+    const dpsTtm = extractTtmDps(annual);
     const enrichedCtx = {
       ...ctx,
       ...(Number.isFinite(latestAnnual.revenue) ? { revenue: latestAnnual.revenue } : {}),
       ...(Number.isFinite(latestAnnual.netIncome) ? { netIncome: latestAnnual.netIncome } : {}),
       ...(Number.isFinite(latestAnnual.fcf) ? { fcf: latestAnnual.fcf } : {}),
       ...(Number.isFinite(latestAnnual.netDebt) ? { netDebt: latestAnnual.netDebt } : {}),
-      ...(Number.isFinite(annual?.dividends?.ttm) ? { dpsTtm: annual.dividends.ttm } : {}),
+      ...(Number.isFinite(dpsTtm) ? { dpsTtm } : {}),
     };
 
     const plan = proposeValuationCalibration({
@@ -438,7 +453,7 @@ export function openCalibrationModal({
             changes: latestSim.changes,
           },
         };
-        const result = await persistValuation(item, card.id, nextValue);
+        const result = await persistValuation(item, card.id, nextValue, fetch, LANG);
         if (item.id > 0) {
           fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/ack`, {
             method: "POST",

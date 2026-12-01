@@ -2153,7 +2153,7 @@ function renderValuationPanel(item, panel, idBlock) {
       stock: editorStock(item),
       onCancel: () => finishValEdit(),
       onDone: async (value) => {
-        const result = await persistValuation(item, card?.id, value);
+        const result = await persistValuation(item, card?.id, value, fetch, LANG);
         Object.assign(item.cfg, result.change); item.id = result.id;
         syncFairUI(item, idBlock, false); finishValEdit();
         return true;

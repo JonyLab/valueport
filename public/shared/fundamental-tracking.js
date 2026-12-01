@@ -218,7 +218,9 @@ export function evaluateFundamentalState({
   nowMs = Date.now(),
 } = {}) {
   const selectedCard = (item?.valuations || []).find((v) => v.id === item?.selectedValuationId);
-  const effectiveValuedAt = (valuedAt || selectedCard?.reviewedAt || selectedCard?.updatedAt || "").slice(0, 10);
+  // Prefer the selected valuation card's own review/update timestamp (matching src/sec-edgar.js:valuationDateOf),
+  // so non-valuation item edits (sort order, name, mos/ext, unselected cards) never mask new filings or news.
+  const effectiveValuedAt = (selectedCard?.reviewedAt || selectedCard?.updatedAt || valuedAt || "").slice(0, 10);
   const valuationContext = {
     fairLow: item?.fairLow || 0,
     fairHigh: item?.fairHigh || 0,

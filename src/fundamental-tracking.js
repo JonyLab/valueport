@@ -8,7 +8,7 @@ import { utcToday } from "./lib/runtime.js";
 import { fetchSecEarnings } from "./sec-edgar.js";
 import { loadFinancialsForSymbol } from "./routes/market.js";
 import { fetchManagementResearch } from "./management-research.js";
-import { createResearchStore } from "./management-research-store.js";
+import { createResearchStore, mergeResearchRefresh } from "./management-research-store.js";
 import { deliverWebhook, decryptWebhook, readFundamentalAlertsEnabled } from "./alerts.js";
 import { parseUsTicker } from "../public/shared/sec-earnings.js";
 import {
@@ -118,13 +118,18 @@ export async function upsertFundamentalState(db, uid, state, { nowIso = new Date
       }
     }
   }
+  // Preserve news-driven "watch" status when a SEC-only sync reports "aligned" while retained news has high-signal items.
+  let effectiveStatus = state.status || "aligned";
+  if (effectiveStatus === "aligned" && newsSignals.some((n) => n?.highSignal)) {
+    effectiveStatus = "watch";
+  }
   const summaryJson = JSON.stringify({
     anomalies: (state.anomalies || []).slice(0, 6),
     reasons: (state.reasons || []).slice(0, 4),
     newsSignals,
   });
   const lastNotifiedKey = notified ? state.signalKey : (prevState?.lastNotifiedKey || "");
-  const lastNotifiedStatus = notified ? state.status : (prevState?.lastNotifiedStatus || "");
+  const lastNotifiedStatus = notified ? effectiveStatus : (prevState?.lastNotifiedStatus || "");
   const lastNotifiedAt = notified ? nowIso : (prevState?.lastNotifiedAt || null);
   const acknowledgedKey = prevState?.acknowledgedKey || "";
   try {
@@ -148,7 +153,7 @@ export async function upsertFundamentalState(db, uid, state, { nowIso = new Date
         last_notified_status=CASE WHEN ? THEN excluded.last_notified_status ELSE fundamental_item_states.last_notified_status END,
         last_notified_at=CASE WHEN ? THEN excluded.last_notified_at ELSE fundamental_item_states.last_notified_at END`
     ).bind(
-      uid, state.itemId, state.symbol || "", state.status || "aligned", state.signalKey || "",
+      uid, state.itemId, state.symbol || "", effectiveStatus, state.signalKey || "",
       state.sourceKind || "", state.latestLabel || "", state.latestDate || "", state.latestUrl || "",
       summaryJson, state.valuedAt || "", nowIso,
       lastNotifiedKey, lastNotifiedStatus, lastNotifiedAt, acknowledgedKey,
@@ -200,19 +205,29 @@ export function registerFundamentalTracking(app, {
       quarterRes = qtr;
     }
 
-    // Source-grounded official IR / earnings news: prefer fresh D1 snapshot, refresh if stale/missing
+    // Source-grounded official IR / earnings news: prefer fresh D1 snapshot; merge refreshes to preserve official IR docs.
     const store = createResearchStore(env.DB);
     try {
       const stored = store ? await store.load(symbol, nowMs) : null;
       if (stored && !refresh && nowMs < stored.refreshAfter) {
         managementResearch = stored.research;
       } else {
-        const live = await fetchResearch(env, symbol, name || "", { now: nowMs, store }).catch(() => null);
-        if (live && live.status === "ok") {
+        const live = await fetchResearch(env, symbol, name || "", {
+          now: nowMs,
+          knownSite: stored?.research?.officialSite,
+          documentStore: store,
+        }).catch(() => null);
+        if (stored) {
+          const merged = mergeResearchRefresh(stored.research, live);
+          managementResearch = merged.research || stored.research;
+          if (merged.research && (!merged.failed || live?.status === "ok")) {
+            await store.save(symbol, merged.research, nowMs, merged.failed);
+          } else {
+            await store.failRefresh(symbol, nowMs);
+          }
+        } else if (live && live.status === "ok") {
           managementResearch = live;
           if (store) await store.save(symbol, live, nowMs, false);
-        } else if (stored) {
-          managementResearch = stored.research;
         }
       }
     } catch {
@@ -275,7 +290,8 @@ export function registerFundamentalTracking(app, {
 
     let delivered = false;
     let deliveryError = null;
-    if (notify && toNotify.length > 0 && configRow?.webhook_enc && (Boolean(configRow.enabled) || force)) {
+    const fundAlertsOn = force || (await readFundamentalAlertsEnabled(env.DB, uid));
+    if (notify && toNotify.length > 0 && configRow?.webhook_enc && fundAlertsOn && (Boolean(configRow.enabled) || force)) {
       let webhookUrl = null;
       try {
         webhookUrl = await decryptWebhook(env, uid, configRow, { selfHost });
@@ -345,7 +361,8 @@ export function registerFundamentalTracking(app, {
     const body = await c.req.json().catch(() => ({}));
     const nowMs = now();
     const itemId = Number.isInteger(Number(body?.itemId)) && Number(body.itemId) > 0 ? Number(body.itemId) : null;
-    const refresh = body?.refresh === true;
+    // Allow force-refresh only on single-item scans so bulk checks cannot bypass SEC edge-cache quotas.
+    const refresh = body?.refresh === true && itemId !== null;
     const notify = body?.notify === true;
     const force = body?.force === true;
 
@@ -414,6 +431,16 @@ export function registerFundamentalTracking(app, {
   // Daily background runner: scans watchlist fundamentals & source-grounded news across active alert users,
   // deduplicates symbol fetches across users, persists D1 states, and sends consolidated Webhook digests.
   async function runDaily(env, { nowMs = now(), concurrency = USER_CONCURRENCY } = {}) {
+    // Fail fast before external SEC/financial/news fetches if the tracking migration has not been applied yet.
+    try {
+      await env.DB.prepare("SELECT 1 FROM fundamental_item_states LIMIT 1").first();
+    } catch (e) {
+      if (isMissingTableError(e)) {
+        return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, failedUsers: 0, triggeredItems: 0, skipped: true };
+      }
+      throw e;
+    }
+
     let configs;
     try {
       const res = await env.DB.prepare(

@@ -379,7 +379,7 @@ export async function mountAlertSettings() {
         const r = await fetch("/api/my/fundamentals/tracking/check", {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ notify: Boolean(config.enabled && config.webhookConfigured) }),
+          body: JSON.stringify({ notify: Boolean(config.enabled && config.webhookConfigured && config.fundamentalAlerts !== false) }),
         });
         const j = await r.json().catch(() => ({}));
         if (!r.ok) {
