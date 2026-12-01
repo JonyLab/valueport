@@ -11,6 +11,7 @@ import { registerAiChats } from "./ai-chats.js";
 import { registerResearch } from "./research.js";
 import { registerManagementResearch } from "./management-research.js";
 import { registerBusinessReports } from "./business-report.js";
+import { registerSecEdgar } from "./sec-edgar.js";
 import { registerMacro, refreshIfStale } from "./macro.js";
 import { registerFeedback } from "./feedback.js";
 import { fetchLongbridgeAssets } from "./brokers/longbridge-assets.js";
@@ -42,6 +43,7 @@ registerAiChats(app);
 registerResearch(app);
 registerManagementResearch(app);
 registerBusinessReports(app);
+registerSecEdgar(app);
 registerMacro(app);
 registerFeedback(app);
 const portfolio = registerPortfolio(app, {

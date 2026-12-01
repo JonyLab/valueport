@@ -22,6 +22,7 @@ import { ri, setNum, mountStockLogo } from "/shared/dom.js";
 import { LOCAL_KEYS, SESSION_KEYS, boardCacheKey, pfCacheKey } from "/shared/storage-keys.js";
 import { fmtBig, fmtPx, niceStep, fdSeries, fdMoney, fdLast, fdDerive, fdBarLine, fdBars, fdLineChart, fdSpark, fdRange, fdChartWrap, aiSparkEl as _aiSparkEl, financialsTable } from "/shared/board/charts.js";
 import { mountAiSettings } from "/shared/board/ai-settings.js";
+import { renderSecEarningsPanel } from "/shared/board/sec-earnings-ui.js";
 
 applyI18n(); // 静态文案先按当前语言渲染
 // 标的 logo：先放首字母占位，/api/logo 图片加载成功再替换；失败（404 / 网络）保留首字母
@@ -1089,16 +1090,30 @@ function renderDetail(item, initialTab = "val") {
     { label: t("d_tab_valuation"), kind: "val" },
     { label: t("d_tab_fundamentals"), kind: "fund" },
     { label: t("d_tab_financials"), kind: "fin" },
+    ...(owner ? [{ label: t("d_tab_sec"), kind: "sec" }] : []),
   ];
   const tabEls = [], panelEls = [];
-  defs.forEach((d, i) => {
+  let secLoaded = false;
+  const loadSecIfNeeded = () => {
+    if (!owner || secLoaded) return;
+    secLoaded = true;
+    renderSecEarningsPanel(item, panelOf("sec"), { onGoValuation: () => tabEls[0]?.click() });
+  };
+  defs.forEach((d) => {
     const on = d.kind === initialTab;
     const b = document.createElement("button"); b.className = "vd-tab" + (on ? " on" : ""); b.textContent = d.label;
     const p = document.createElement("div"); p.className = "vd-panel p-" + d.kind + (on ? " on" : "");
-    b.addEventListener("click", () => { tabEls.forEach((x) => x.classList.remove("on")); panelEls.forEach((x) => x.classList.remove("on")); b.classList.add("on"); p.classList.add("on"); });
+    b.addEventListener("click", () => {
+      tabEls.forEach((x) => x.classList.remove("on"));
+      panelEls.forEach((x) => x.classList.remove("on"));
+      b.classList.add("on");
+      p.classList.add("on");
+      if (d.kind === "sec") loadSecIfNeeded();
+    });
     tabsNav.appendChild(b); panels.appendChild(p); tabEls.push(b); panelEls.push(p);
   });
   const panelOf = (kind) => panelEls[defs.findIndex((d) => d.kind === kind)];
+  if (initialTab === "sec") loadSecIfNeeded();
   detailGoFinancials = () => { tabEls[defs.findIndex((d) => d.kind === "fin")].click(); panelOf("fin").scrollIntoView({ block: "start", behavior: "auto" }); };
   detailGoFund = (sec) => {
     tabEls[defs.findIndex((d) => d.kind === "fund")].click();

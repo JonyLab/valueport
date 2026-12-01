@@ -15,6 +15,7 @@ import { registerMethodAi } from "./ai/method.js";
 import { registerThesisAi } from "./ai/thesis.js";
 import { registerReviewBriefAi } from "./ai/review-brief.js";
 import { registerPortfolioQuery } from "./ai/portfolio-query.js";
+import { registerSecEarningsAi } from "./ai/sec-earnings.js";
 
 export { plain, salvageJson } from "./ai/shared.js";
 export { aiConfig, chatComplete, WORKERS_MODELS, SITE_KEY_MODELS, siteKeyModels, validateModel, userAi, DAILY_LIMIT, isWorkersQuotaError } from "./ai/provider.js";
@@ -23,6 +24,7 @@ export { BUSINESS_TYPES, validateMethodReq, buildMethodPrompt, parsePicks } from
 export { validateNoteReq, buildNotePrompt, parseThesis, parseNote, validateThesisGuide, guideReferences, clearNoConflict, buildDriverGuidePrompt, buildThesisGuidePrompt, parseThesisGuide } from "./ai/thesis.js";
 export { validateReviewReq, buildReviewPrompt, parseReview, validateBriefReq, buildBriefPrompt, parseBrief } from "./ai/review-brief.js";
 export { validatePfReq, buildPfPrompt, parsePfQuery } from "./ai/portfolio-query.js";
+export { validateSecAiReq, buildSecAiPrompt, parseSecAiSummary } from "./ai/sec-earnings.js";
 
 export function registerAi(app, { chat = chatComplete } = {}) {
   const runChat = createChatRunner(chat);
@@ -32,5 +34,6 @@ export function registerAi(app, { chat = chatComplete } = {}) {
   registerThesisAi(app, runChat);
   registerReviewBriefAi(app, runChat);
   registerPortfolioQuery(app, runChat);
+  registerSecEarningsAi(app, runChat);
   registerAssist(app, runChat);
 }
