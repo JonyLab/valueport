@@ -2,7 +2,7 @@ import { describe, it, expect, beforeAll, afterEach } from "vitest";
 import { env, SELF, fetchMock } from "cloudflare:test";
 import { Hono } from "hono";
 import alertMigration from "../migrations/2026-12-01-valuation-alerts.sql?raw";
-import { registerAlerts } from "../src/alerts.js";
+import { registerAlerts, deliverWebhook } from "../src/alerts.js";
 import worker from "../src/index.js";
 
 async function applySql(sqlText) {
@@ -151,11 +151,11 @@ describe("webhook test & manual check delivery + deduplication", () => {
     const { cookie } = await registerUser("al_tester");
     expect((await call(cookie, "/api/my/alerts/test", "POST", {})).status).toBe(400);
 
-    // Unsaved Feishu webhook test
+    // Unsaved Feishu webhook test (requires code === 0 / StatusCode === 0 on HTTP 200)
     let receivedBody = null;
     fetchMock.get("https://open.feishu.cn").intercept({ path: "/open-apis/bot/v2/hook/t1", method: "POST" }).reply((opts) => {
       receivedBody = JSON.parse(opts.body);
-      return { statusCode: 200, data: JSON.stringify({ ok: true }) };
+      return { statusCode: 200, data: JSON.stringify({ code: 0, msg: "success" }) };
     });
     const ok = await call(cookie, "/api/my/alerts/test", "POST", {
       webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/t1",
@@ -165,6 +165,37 @@ describe("webhook test & manual check delivery + deduplication", () => {
     expect((await ok.json()).ok).toBe(true);
     expect(receivedBody.msg_type).toBe("text");
     expect(receivedBody.content.text).toContain("测试提醒");
+
+    // Feishu / DingTalk / WeCom HTTP 200 with non-zero business error code must fail as webhook_provider_rejected
+    fetchMock.get("https://open.feishu.cn").intercept({ path: "/open-apis/bot/v2/hook/bad", method: "POST" }).reply(200, JSON.stringify({ code: 19024, msg: "Key Words Not Found" }));
+    const feishuBad = await call(cookie, "/api/my/alerts/test", "POST", { webhookUrl: "https://open.feishu.cn/open-apis/bot/v2/hook/bad" });
+    expect(feishuBad.status).toBe(502);
+    const feishuBadJson = await feishuBad.json();
+    expect(feishuBadJson.error).toBe("webhook_provider_rejected");
+    expect(JSON.stringify(feishuBadJson)).not.toContain("Key Words");
+
+    fetchMock.get("https://oapi.dingtalk.com").intercept({ path: "/robot/send?access_token=bad", method: "POST" }).reply(200, JSON.stringify({ errcode: 310000, errmsg: "keywords not in content" }));
+    const dingBad = await call(cookie, "/api/my/alerts/test", "POST", { webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=bad" });
+    expect(dingBad.status).toBe(502);
+    expect((await dingBad.json()).error).toBe("webhook_provider_rejected");
+
+    fetchMock.get("https://qyapi.weixin.qq.com").intercept({ path: "/cgi-bin/webhook/send?key=bad", method: "POST" }).reply(200, JSON.stringify({ errcode: 93000, errmsg: "invalid webhook url" }));
+    const wecomBad = await call(cookie, "/api/my/alerts/test", "POST", { webhookUrl: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=bad" });
+    expect(wecomBad.status).toBe(502);
+    expect((await wecomBad.json()).error).toBe("webhook_provider_rejected");
+
+    // Non-string webhookUrl and self-origin host are rejected with 400
+    const nonStr = await call(cookie, "/api/my/alerts/test", "POST", { webhookUrl: { url: "https://hooks.slack.com/x" } });
+    expect(nonStr.status).toBe(400);
+    expect((await nonStr.json()).error).toBe("invalid_webhook_url");
+
+    const selfLoop = await SELF.fetch("https://app.valueport.io/api/my/alerts/test", {
+      method: "POST",
+      headers: { ...J, cookie },
+      body: JSON.stringify({ webhookUrl: "https://app.valueport.io/api/my/alerts/check" }),
+    });
+    expect(selfLoop.status).toBe(400);
+    expect((await selfLoop.json()).error).toBe("invalid_webhook_url");
 
     // 302 redirect is blocked (SSRF defense)
     fetchMock.get("https://hooks.example.org").intercept({ path: "/redir", method: "POST" }).reply(302, "", {
@@ -323,5 +354,257 @@ describe("scheduled runner", () => {
     worker.scheduled({ cron: "0 * * * *" }, env, { waitUntil: (p) => promises.push(p) });
     expect(promises).toHaveLength(1);
     await expect(Promise.all(promises)).resolves.toBeDefined();
+  });
+
+  it("isolates daily 30 22 * * * cron so portfolio.runDaily failure does not reject alerts", async () => {
+    // broker_accounts table is intentionally absent in this test suite, so portfolio.runDaily throws,
+    // yet worker.scheduled must settle cleanly and still run valuation alerts.
+    await env.DB.prepare("UPDATE alert_configs SET enabled=0").run();
+    const promises = [];
+    worker.scheduled({ cron: "30 22 * * *" }, env, { waitUntil: (p) => promises.push(p) });
+    expect(promises).toHaveLength(1);
+    const settled = await promises[0];
+    expect(Array.isArray(settled)).toBe(true);
+    expect(settled.every((r) => r.status === "fulfilled")).toBe(true);
+  });
+});
+
+describe("hardening, rate limits, pre-migration fallback, and edge cases", () => {
+  it("treats Feishu/DingTalk/WeCom HTTP 200 business error during check as failure and does NOT advance cooldown", async () => {
+    const { cookie, uid } = await registerUser("al_provider_err");
+    await call(cookie, "/api/my/items", "POST", {
+      ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 200, fairHigh: 250, mos: 20, ext: 20,
+    });
+    await call(cookie, "/api/my/alerts", "PUT", {
+      enabled: true, zones: ["deep"], cooldownHours: 24, webhookUrl: "https://oapi.dingtalk.com/robot/send?access_token=abc",
+    });
+
+    mockTencentQuote("usAAPL", 150);
+    fetchMock.get("https://oapi.dingtalk.com").intercept({ path: "/robot/send?access_token=abc", method: "POST" })
+      .reply(200, JSON.stringify({ errcode: 310000, errmsg: "bad keyword" }));
+    const res = await call(cookie, "/api/my/alerts/check", "POST", {});
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toBe("webhook_provider_rejected");
+
+    const st = await env.DB.prepare("SELECT last_alert_at, last_alert_zone FROM alert_item_states WHERE user_id=?").bind(uid).first();
+    expect(st.last_alert_at).toBeNull();
+    expect(st.last_alert_zone).toBeNull();
+  });
+
+  it("enforces per-user rate limits (429) on /api/my/alerts/test and /api/my/alerts/check and rejects self-origin PUT", async () => {
+    const { cookie, uid } = await registerUser("al_ratelimit");
+
+    // Self-origin hostname rejected on PUT
+    const selfPut = await SELF.fetch("https://board.valueport.io/api/my/alerts", {
+      method: "PUT",
+      headers: { ...J, cookie },
+      body: JSON.stringify({ enabled: true, webhookUrl: "https://board.valueport.io/api/my/alerts/test" }),
+    });
+    expect(selfPut.status).toBe(400);
+    expect((await selfPut.json()).error).toBe("invalid_webhook_url");
+
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", uid); await next(); });
+    registerAlerts(app, {
+      getQuotes: async () => ({ quotes: {} }),
+      fetchImpl: async () => new Response("ok", { status: 200 }),
+      testDailyLimit: 2,
+      checkDailyLimit: 2,
+    });
+
+    // Test endpoint hits 429 on 3rd call
+    for (let i = 0; i < 2; i++) {
+      const r = await app.fetch(new Request("https://x/api/my/alerts/test", {
+        method: "POST", headers: J, body: JSON.stringify({ webhookUrl: "https://hooks.slack.com/services/a/b/c" }),
+      }), env);
+      expect(r.status).toBe(200);
+    }
+    const test429 = await app.fetch(new Request("https://x/api/my/alerts/test", {
+      method: "POST", headers: J, body: JSON.stringify({ webhookUrl: "https://hooks.slack.com/services/a/b/c" }),
+    }), env);
+    expect(test429.status).toBe(429);
+    expect((await test429.json()).error).toBe("rate_limit");
+
+    // Check endpoint hits 429 on 3rd call
+    for (let i = 0; i < 2; i++) {
+      const r = await app.fetch(new Request("https://x/api/my/alerts/check", {
+        method: "POST", headers: J, body: "{}",
+      }), env);
+      expect(r.status).toBe(200);
+    }
+    const check429 = await app.fetch(new Request("https://x/api/my/alerts/check", {
+      method: "POST", headers: J, body: "{}",
+    }), env);
+    expect(check429.status).toBe(429);
+    expect((await check429.json()).error).toBe("rate_limit");
+  });
+
+  it("degrades gracefully on missing tables (200 empty on GET, 503 on PUT/test/check)", async () => {
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", 42); await next(); });
+    registerAlerts(app, { getQuotes: async () => ({ quotes: {} }) });
+
+    const missingDbEnv = {
+      ...env,
+      DB: {
+        prepare: () => ({
+          bind: () => ({
+            first: async () => { throw new Error("D1_ERROR: no such table: alert_configs"); },
+            all: async () => { throw new Error("D1_ERROR: no such table: alert_configs"); },
+            run: async () => { throw new Error("D1_ERROR: no such table: alert_configs"); },
+          }),
+        }),
+      },
+    };
+
+    const g = await app.fetch(new Request("https://x/api/my/alerts"), missingDbEnv);
+    expect(g.status).toBe(200);
+    expect(await g.json()).toMatchObject({ migrationPending: true, states: [], config: { enabled: false, webhookConfigured: false } });
+
+    const p = await app.fetch(new Request("https://x/api/my/alerts", {
+      method: "PUT", headers: J, body: JSON.stringify({ enabled: false }),
+    }), missingDbEnv);
+    expect(p.status).toBe(503);
+    expect((await p.json()).error).toBe("alert_storage_unavailable");
+
+    const t = await app.fetch(new Request("https://x/api/my/alerts/test", {
+      method: "POST", headers: J, body: JSON.stringify({ webhookUrl: "https://hooks.slack.com/services/a/b/c" }),
+    }), missingDbEnv);
+    expect(t.status).toBe(503);
+    expect((await t.json()).error).toBe("alert_storage_unavailable");
+
+    const chk = await app.fetch(new Request("https://x/api/my/alerts/check", {
+      method: "POST", headers: J, body: "{}",
+    }), missingDbEnv);
+    expect(chk.status).toBe(503);
+    expect((await chk.json()).error).toBe("alert_storage_unavailable");
+  });
+
+  it("survives partial chunk failure in fetchQuotesChunked (>50 symbols)", async () => {
+    const { cookie, uid } = await registerUser("al_chunks");
+    // Insert 55 valued items so fetchQuotesChunked splits into 2 chunks (50 + 5)
+    const now = new Date().toISOString();
+    const stmts = Array.from({ length: 55 }, (_, i) =>
+      env.DB.prepare(
+        "INSERT INTO items (user_id,ticker,name,symbol,fair_low,fair_high,mos,ext,sort_order,valuations,updated_at) VALUES (?,?,?,?,200,250,20,20,?,'[]',?)"
+      ).bind(uid, `T${i}`, `Stock ${i}`, `usT${i}`, i, now)
+    );
+    await env.DB.batch(stmts);
+    await call(cookie, "/api/my/alerts", "PUT", {
+      enabled: true, zones: ["deep"], webhookUrl: "https://chunks.example.org/hook",
+    });
+
+    let chunkCalls = 0;
+    let deliveredPayload = null;
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", uid); await next(); });
+    registerAlerts(app, {
+      getQuotes: async (_env, syms) => {
+        chunkCalls++;
+        if (chunkCalls === 1) throw new Error("chunk 1 upstream 502");
+        const quotes = {};
+        for (const s of syms) quotes[s] = 150; // deep zone for chunk 2 items
+        return { quotes };
+      },
+      fetchImpl: async (_url, opts) => {
+        deliveredPayload = JSON.parse(opts.body);
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const res = await app.fetch(new Request("https://x/api/my/alerts/check", { method: "POST", headers: J, body: "{}" }), env);
+    expect(res.status).toBe(200);
+    const json = await res.json();
+    expect(chunkCalls).toBe(2);
+    expect(json.delivered).toBe(true);
+    expect(json.evaluated).toBe(5);
+    expect(deliveredPayload.count).toBe(5);
+  });
+
+  it("preserves existing last_error and returns quotes_unavailable when quotes are empty", async () => {
+    const { cookie, uid } = await registerUser("al_empty_quotes");
+    await call(cookie, "/api/my/items", "POST", {
+      ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 200, fairHigh: 250, mos: 20, ext: 20,
+    });
+    await call(cookie, "/api/my/alerts", "PUT", {
+      enabled: true, zones: ["deep"], webhookUrl: "https://empty.example.org/hook",
+    });
+    await env.DB.prepare("UPDATE alert_configs SET last_error='webhook_http_503' WHERE user_id=?").bind(uid).run();
+
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", uid); await next(); });
+    registerAlerts(app, { getQuotes: async () => ({ quotes: {} }) });
+
+    const res = await app.fetch(new Request("https://x/api/my/alerts/check", { method: "POST", headers: J, body: "{}" }), env);
+    expect(res.status).toBe(502);
+    const json = await res.json();
+    expect(json).toMatchObject({ ok: false, error: "quotes_unavailable", quotesUnavailable: true, evaluated: 0 });
+
+    const row = await env.DB.prepare("SELECT last_error, last_check_at FROM alert_configs WHERE user_id=?").bind(uid).first();
+    expect(row.last_error).toBe("webhook_http_503");
+    expect(row.last_check_at).toBeNull();
+  });
+
+  it("guards /api/my/alerts/check when enabled=0 unless force=true is passed", async () => {
+    const { cookie, uid } = await registerUser("al_disabled_guard");
+    await call(cookie, "/api/my/items", "POST", {
+      ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 200, fairHigh: 250, mos: 20, ext: 20,
+    });
+    await call(cookie, "/api/my/alerts", "PUT", {
+      enabled: false, zones: ["deep"], webhookUrl: "https://disabled.example.org/hook",
+    });
+
+    let deliveries = 0;
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", uid); await next(); });
+    registerAlerts(app, {
+      getQuotes: async () => ({ quotes: { usAAPL: 150 } }),
+      fetchImpl: async () => { deliveries++; return new Response("ok", { status: 200 }); },
+    });
+
+    const skipped = await (await app.fetch(new Request("https://x/api/my/alerts/check", {
+      method: "POST", headers: J, body: "{}",
+    }), env)).json();
+    expect(skipped).toMatchObject({ ok: true, delivered: false, reason: "alerts_disabled" });
+    expect(deliveries).toBe(0);
+
+    const forced = await (await app.fetch(new Request("https://x/api/my/alerts/check", {
+      method: "POST", headers: J, body: JSON.stringify({ force: true }),
+    }), env)).json();
+    expect(forced).toMatchObject({ ok: true, delivered: true });
+    expect(deliveries).toBe(1);
+  });
+
+  it("cleans up alert_item_states when PUT /api/my/items/:id changes symbol", async () => {
+    const { cookie, uid } = await registerUser("al_sym_change");
+    const { id: itemId } = await (await call(cookie, "/api/my/items", "POST", {
+      ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 200, fairHigh: 250, mos: 20, ext: 20,
+    })).json();
+    await env.DB.prepare(
+      "INSERT INTO alert_item_states (user_id, item_id, symbol, last_zone, last_price, last_alert_zone, last_alert_at, updated_at) VALUES (?,?,?,'deep',150,'deep','2026-12-01T10:00:00Z','2026-12-01T10:00:00Z')"
+    ).bind(uid, itemId, "usAAPL").run();
+
+    // Updating fair range with same symbol keeps state
+    await call(cookie, `/api/my/items/${itemId}`, "PUT", {
+      ticker: "AAPL", name: "Apple", symbol: "usAAPL", fairLow: 210, fairHigh: 260, mos: 20, ext: 20,
+    });
+    expect(await env.DB.prepare("SELECT symbol FROM alert_item_states WHERE user_id=? AND item_id=?").bind(uid, itemId).first()).toEqual({ symbol: "usAAPL" });
+
+    // Replacing symbol cleans up stale alert state
+    const upd = await call(cookie, `/api/my/items/${itemId}`, "PUT", {
+      ticker: "MSFT", name: "Microsoft", symbol: "usMSFT", fairLow: 380, fairHigh: 450, mos: 20, ext: 20,
+    });
+    expect(upd.status).toBe(200);
+    expect(await env.DB.prepare("SELECT * FROM alert_item_states WHERE user_id=? AND item_id=?").bind(uid, itemId).first()).toBeNull();
+  });
+
+  it("handles deliverWebhook network/timeout errors cleanly", async () => {
+    const netErr = await deliverWebhook(
+      "https://hooks.slack.com/services/T/B/X",
+      { text: "hello" },
+      async () => { throw new Error("ETIMEDOUT"); },
+      { timeoutMs: 50 }
+    );
+    expect(netErr).toMatchObject({ ok: false, status: 0, error: "webhook_network_error" });
   });
 });

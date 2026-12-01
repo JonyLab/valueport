@@ -38,6 +38,11 @@ function mapApiError(code) {
     case "invalid_cooldown": return t("al_err_cooldown");
     case "alert_storage_unavailable":
     case "webhook_unreadable": return t("al_err_storage");
+    case "rate_limit": return t("al_err_rate_limit");
+    case "webhook_provider_rejected": return t("al_err_provider");
+    case "quotes_unavailable": return t("al_err_quotes");
+    case "webhook_redirect_blocked": return t("al_err_redirect");
+    case "webhook_network_error": return t("al_err_net");
     default: return code || t("st_failed");
   }
 }
@@ -305,6 +310,8 @@ export async function mountAlertSettings() {
         if (j.delivered && j.triggered?.length) {
           const names = j.triggered.map((it) => it.ticker || it.symbol).slice(0, 4).join(zh ? "、" : ", ");
           msg = t("al_check_sent", n, j.triggered.length, names);
+        } else if (j.reason === "alerts_disabled" && j.triggered?.length) {
+          msg = t("al_check_disabled", n, j.triggered.length);
         } else if (j.reason === "webhook_not_configured" && j.triggered?.length) {
           msg = t("al_check_no_hook", n, j.triggered.length);
         } else if (j.suppressed?.length) {
@@ -339,6 +346,9 @@ export async function mountAlertSettings() {
             draw();
             const resEl = host.querySelector(".al-form .ai-result");
             if (resEl) { resEl.className = "ai-result ok"; resEl.textContent = t("al_cleared"); }
+          } else {
+            setSaveState("err", t("st_failed"));
+            showResult("bad", mapApiError(j.error || String(r.status)));
           }
         } catch {
           showResult("bad", t("al_err_net"));

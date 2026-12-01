@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   ALERT_ZONE_KEYS,
   DEFAULT_ALERT_ZONES,
+  MAX_ALERT_ITEMS_IN_TEXT,
   zoneOfPrice,
   normalizeAlertZones,
   validateWebhookUrl,
   maskWebhookUrl,
+  isProviderResponseOk,
   validateAlertConfigInput,
   evaluateValuationAlerts,
   commitAlertStates,
@@ -70,32 +72,62 @@ describe("validateWebhookUrl & maskWebhookUrl", () => {
     const u2 = validateWebhookUrl("https://open.feishu.cn/open-apis/bot/v2/hook/abc123?k=v");
     expect(u2).toBe("https://open.feishu.cn/open-apis/bot/v2/hook/abc123?k=v");
     expect(maskWebhookUrl(u2)).toBe("https://open.feishu.cn/…");
+
+    // Explicit default HTTPS port :443 is allowed
+    const u3 = validateWebhookUrl("https://hooks.slack.com:443/services/T000/B000/token");
+    expect(u3).toBe("https://hooks.slack.com/services/T000/B000/token");
   });
 
-  it("rejects non-HTTPS, credentials, custom ports, private/local hosts, and IP literals", () => {
+  it("rejects non-HTTPS, credentials, custom ports, private/local/self hosts, trailing dots, and IP literals", () => {
     const bad = [
       "",
+      123,
+      {},
       "not-a-url",
       "http://hooks.slack.com/services/1",
       "https://user:pass@hooks.slack.com/hook",
       "https://hooks.slack.com:8443/hook",
+      "https://hooks.slack.com./services/1",
       "https://localhost/hook",
       "https://sub.localhost/hook",
       "https://app.internal/hook",
       "https://printer.local/hook",
       "https://metadata.google.internal/computeMetadata/v1/",
       "https://127.0.0.1/hook",
+      "https://0177.0.0.1/hook",
+      "https://0x7f.0.0.1/hook",
       "https://169.254.169.254/latest/meta-data",
       "https://10.0.0.1/hook",
       "https://[::1]/hook",
+      "https://[::ffff:127.0.0.1]/hook",
       "https://2130706433/hook",
       "https://0x7f000001/hook",
       "https://example.com/hook with space",
       "https://example.com/" + "a".repeat(1000),
     ];
     for (const url of bad) {
-      expect(validateWebhookUrl(url), `should reject ${url}`).toBeNull();
+      expect(validateWebhookUrl(url), `should reject ${String(url)}`).toBeNull();
     }
+    expect(validateWebhookUrl("https://board.valueport.app/api/hook", { selfHost: "board.valueport.app" })).toBeNull();
+  });
+});
+
+describe("isProviderResponseOk", () => {
+  it("validates Feishu, DingTalk, and WeCom HTTP-200 business payloads", () => {
+    expect(isProviderResponseOk("feishu", JSON.stringify({ code: 0, msg: "success" }))).toBe(true);
+    expect(isProviderResponseOk("feishu", JSON.stringify({ StatusCode: 0, StatusMessage: "success" }))).toBe(true);
+    expect(isProviderResponseOk("feishu", JSON.stringify({ code: 19024, msg: "Key Words Not Found" }))).toBe(false);
+    expect(isProviderResponseOk("feishu", JSON.stringify({ StatusCode: 19024 }))).toBe(false);
+    expect(isProviderResponseOk("feishu", JSON.stringify({ ok: true }))).toBe(false);
+    expect(isProviderResponseOk("feishu", "not json")).toBe(false);
+
+    expect(isProviderResponseOk("dingtalk", JSON.stringify({ errcode: 0, errmsg: "ok" }))).toBe(true);
+    expect(isProviderResponseOk("dingtalk", JSON.stringify({ errcode: 310000, errmsg: "sign not match" }))).toBe(false);
+
+    expect(isProviderResponseOk("wecom", JSON.stringify({ errcode: 0, errmsg: "ok" }))).toBe(true);
+    expect(isProviderResponseOk("wecom", JSON.stringify({ errcode: 93000, errmsg: "invalid webhook" }))).toBe(false);
+
+    expect(isProviderResponseOk("generic", "")).toBe(true);
   });
 });
 
@@ -108,6 +140,12 @@ describe("validateAlertConfigInput", () => {
     expect(validateAlertConfigInput({ enabled: false, cooldownHours: 2.5 })).toEqual({ ok: false, error: "invalid_cooldown" });
     expect(validateAlertConfigInput({ enabled: false, lang: "fr" })).toEqual({ ok: false, error: "invalid_lang" });
     expect(validateAlertConfigInput({ enabled: true, webhookUrl: "http://example.com/hook" })).toEqual({ ok: false, error: "invalid_webhook_url" });
+    // Non-string webhookUrl values must fail validation instead of silently keeping existing webhook
+    const existingWithHook = { enabled: true, zones: ["deep"], cooldownHours: 24, lang: "zh", webhookConfigured: true };
+    expect(validateAlertConfigInput({ webhookUrl: 12345 }, existingWithHook)).toEqual({ ok: false, error: "invalid_webhook_url" });
+    expect(validateAlertConfigInput({ webhookUrl: { url: "https://hooks.slack.com/a" } }, existingWithHook)).toEqual({ ok: false, error: "invalid_webhook_url" });
+    expect(validateAlertConfigInput({ webhookUrl: ["https://hooks.slack.com/a"] }, existingWithHook)).toEqual({ ok: false, error: "invalid_webhook_url" });
+    expect(validateAlertConfigInput({ enabled: true, webhookUrl: "https://self.example.org/hook" }, null, { selfHost: "self.example.org" })).toEqual({ ok: false, error: "invalid_webhook_url" });
 
     const okNew = validateAlertConfigInput({
       enabled: true,
@@ -237,19 +275,71 @@ describe("evaluateValuationAlerts & commitAlertStates", () => {
     expect(rLater.triggered[0].reason).toBe("reentered_zone");
   });
 
-  it("triggers immediately without waiting for cooldown when crossing into a different target zone", () => {
-    const states = [{ itemId: 1, symbol: "usAAPL", lastZone: "under", lastPrice: 180, lastAlertZone: "under", lastAlertAt: new Date(T0).toISOString() }];
-    // Only 1 hour later, AAPL drops further from "under" into "deep" -> immediate zone_changed alert!
-    const r = evaluateValuationAlerts({
+  it("triggers immediately when escalating to a more severe zone or opposite side, but suppresses adjacent oscillation (deep <-> under)", () => {
+    // Escalation: under -> deep within cooldown triggers immediately
+    const fromUnder = [{ itemId: 1, symbol: "usAAPL", lastZone: "under", lastPrice: 180, lastAlertZone: "under", lastAlertAt: new Date(T0).toISOString() }];
+    const escalated = evaluateValuationAlerts({
       items: [AAPL],
       quotes: { usAAPL: 155 },
       zones: ["deep", "under", "xover"],
       cooldownHours: 24,
-      states,
+      states: fromUnder,
+      now: T0 + 1 * HOUR,
+    });
+    expect(escalated.triggered).toHaveLength(1);
+    expect(escalated.triggered[0]).toMatchObject({ itemId: 1, zone: "deep", prevZone: "under", reason: "zone_changed" });
+
+    // Oscillation bounce back: deep -> under within cooldown is suppressed!
+    const fromDeep = commitAlertStates(escalated.nextStates, true, new Date(T0 + 1 * HOUR).toISOString());
+    const bounceToUnder = evaluateValuationAlerts({
+      items: [AAPL],
+      quotes: { usAAPL: 165 },
+      zones: ["deep", "under", "xover"],
+      cooldownHours: 24,
+      states: fromDeep,
+      now: T0 + 2 * HOUR,
+    });
+    expect(bounceToUnder.triggered).toHaveLength(0);
+    expect(bounceToUnder.suppressed).toHaveLength(1);
+    expect(bounceToUnder.suppressed[0]).toMatchObject({ itemId: 1, zone: "under", reason: "cooldown" });
+
+    // And dipping back to deep 1 hour later is still suppressed!
+    const bounceBackDeep = evaluateValuationAlerts({
+      items: [AAPL],
+      quotes: { usAAPL: 155 },
+      zones: ["deep", "under", "xover"],
+      cooldownHours: 24,
+      states: commitAlertStates(bounceToUnder.nextStates, false, new Date(T0 + 2 * HOUR).toISOString()),
+      now: T0 + 3 * HOUR,
+    });
+    expect(bounceBackDeep.triggered).toHaveLength(0);
+    expect(bounceBackDeep.suppressed).toHaveLength(1);
+
+    // Opposite side of fair value (deep -> xover) still triggers immediately!
+    const opposite = evaluateValuationAlerts({
+      items: [AAPL],
+      quotes: { usAAPL: 320 },
+      zones: ["deep", "under", "xover"],
+      cooldownHours: 24,
+      states: fromDeep,
+      now: T0 + 2 * HOUR,
+    });
+    expect(opposite.triggered).toHaveLength(1);
+    expect(opposite.triggered[0]).toMatchObject({ itemId: 1, zone: "xover", reason: "zone_changed" });
+  });
+
+  it("ignores stale cooldown state when itemId stays the same but symbol changed", () => {
+    const staleForOldSymbol = [{ itemId: 1, symbol: "usGOOG", lastZone: "deep", lastPrice: 120, lastAlertZone: "deep", lastAlertAt: new Date(T0).toISOString() }];
+    const r = evaluateValuationAlerts({
+      items: [AAPL],
+      quotes: { usAAPL: 150 },
+      zones: ["deep"],
+      cooldownHours: 24,
+      states: staleForOldSymbol,
       now: T0 + 1 * HOUR,
     });
     expect(r.triggered).toHaveLength(1);
-    expect(r.triggered[0]).toMatchObject({ itemId: 1, zone: "deep", prevZone: "under", reason: "zone_changed" });
+    expect(r.triggered[0]).toMatchObject({ itemId: 1, symbol: "usAAPL", prevZone: null, reason: "in_target_zone" });
   });
 
   it("re-triggers after cooldown elapses while remaining in target zone", () => {
@@ -336,5 +426,29 @@ describe("buildAlertMessage & formatWebhookPayload", () => {
       text: ev.text,
     });
     expect(formatWebhookPayload("https://my-hooks.example.org/valueport", ev)).toEqual(ev);
+  });
+
+  it("truncates large batches (>15 items) cleanly under Discord 2000-char and WeCom 2048-byte limits", () => {
+    const many = Array.from({ length: 25 }, (_, i) => ({
+      ...sampleItem,
+      itemId: i + 1,
+      symbol: `usSTK${i + 1}`,
+      ticker: `STK${i + 1}`,
+      name: `测试长公司名称股份有限企业编号${i + 1}`,
+    }));
+    const utf8Len = (s) => new TextEncoder().encode(s).byteLength;
+
+    const zhMsg = buildAlertMessage(many, { board: { slug: "b", name: "价值组合" }, lang: "zh" });
+    expect(zhMsg.count).toBe(25);
+    expect(zhMsg.text.length).toBeLessThan(2000);
+    expect(utf8Len(zhMsg.text)).toBeLessThan(2048);
+    expect(zhMsg.text).toContain("请在看板查看");
+    expect(zhMsg.text.split("\n").filter((l) => l.startsWith("• ")).length).toBeLessThanOrEqual(MAX_ALERT_ITEMS_IN_TEXT);
+
+    const enMsg = buildAlertMessage(many, { board: { slug: "b", name: "Value Portfolio" }, lang: "en" });
+    expect(enMsg.text.length).toBeLessThan(2000);
+    expect(utf8Len(enMsg.text)).toBeLessThan(2048);
+    expect(enMsg.text).toContain("view on your board");
+    expect(enMsg.text.split("\n").filter((l) => l.startsWith("• ")).length).toBeLessThanOrEqual(MAX_ALERT_ITEMS_IN_TEXT);
   });
 });

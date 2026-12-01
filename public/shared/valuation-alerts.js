@@ -7,6 +7,9 @@ export const DEFAULT_ALERT_ZONES = ["deep", "xover"];
 export const DEFAULT_COOLDOWN_HOURS = 24;
 export const MIN_COOLDOWN_HOURS = 1;
 export const MAX_COOLDOWN_HOURS = 720;
+export const MAX_ALERT_ITEMS_IN_TEXT = 15;
+export const MAX_ALERT_TEXT_CHARS = 1800;
+export const MAX_ALERT_TEXT_BYTES = 1900;
 
 export const ZONE_META = {
   deep:  { zh: "击球区", en: "Strike zone" },
@@ -16,9 +19,16 @@ export const ZONE_META = {
   xover: { zh: "泡沫区", en: "Bubble" },
 };
 
+// Severity (distance from fair value) and side of fair value, used to prevent
+// rapid oscillation spam across adjacent target zones (e.g. deep <-> under).
+const ZONE_SEVERITY = { deep: 2, under: 1, fair: 0, over: 1, xover: 2 };
+const ZONE_SIDE = { deep: -1, under: -1, fair: 0, over: 1, xover: 1 };
+
 const ZONE_SET = new Set(ALERT_ZONE_KEYS);
 const PRIVATE_HOST_RE = /(?:^|\.)(?:localhost|local|localhost\.localdomain|internal|intranet|corp|lan|home\.arpa|test|invalid|example)$/;
 const METADATA_HOSTS = new Set(["metadata.google.internal", "metadata.goog", "instance-data"]);
+const NUMERIC_IP_RE = /^(?:0x[0-9a-f]+|0[0-7]+|\d+)(?:\.(?:0x[0-9a-f]+|0[0-7]+|\d+))*$/i;
+const UTF8 = new TextEncoder();
 
 function round2(n) {
   return Math.round(n * 100) / 100;
@@ -31,6 +41,15 @@ function round1(n) {
 function fmtNum(n) {
   if (!Number.isFinite(n)) return "—";
   return Math.abs(n) >= 100 ? String(round2(n)) : String(Math.round(n * 1000) / 1000);
+}
+
+function utf8Bytes(str) {
+  return UTF8.encode(str).byteLength;
+}
+
+function clipText(str, max) {
+  const s = String(str || "").trim();
+  return s.length > max ? s.slice(0, max - 1) + "…" : s;
 }
 
 // Classify an item + live price into one of the five canonical valuation zones.
@@ -76,22 +95,42 @@ export function normalizeAlertZones(raw) {
   return ALERT_ZONE_KEYS.filter((k) => picked.has(k));
 }
 
+function isDisallowedHost(host, selfHost) {
+  if (!host || !host.includes(".") || host.endsWith(".") || host.startsWith(".")) return true;
+  if (host.includes(":") || host.startsWith("[") || host.includes("]")) return true;
+  if (NUMERIC_IP_RE.test(host)) return true;
+  if (PRIVATE_HOST_RE.test(host) || METADATA_HOSTS.has(host)) return true;
+  if (selfHost && host === selfHost) return true;
+  return false;
+}
+
 // Validate user-supplied Webhook URL with strict SSRF defenses:
-// HTTPS only, public domain (no raw IPv4/IPv6, no localhost/internal domains, no credentials, no custom ports).
-export function validateWebhookUrl(raw) {
+// HTTPS only, public domain (no raw/octal/hex/IPv6/IPv4-mapped IP literals, no localhost/internal
+// domains, no trailing-dot hostnames, no self-origin host, no credentials, no non-443 ports).
+export function validateWebhookUrl(raw, { selfHost = "" } = {}) {
   if (typeof raw !== "string") return null;
   const s = raw.trim();
   if (!s || s.length > 1000 || /[\s\x00-\x1f\x7f]/.test(s)) return null;
+  const normSelf = typeof selfHost === "string" ? selfHost.trim().toLowerCase().replace(/\.$/, "") : "";
+
+  // Inspect raw authority host before WHATWG URL normalization catches trailing dots or octal/hex IP forms.
+  const authMatch = /^https:\/\/([^/?#]+)/i.exec(s);
+  if (!authMatch) return null;
+  const rawAuthority = authMatch[1];
+  if (rawAuthority.includes("@") || rawAuthority.includes("[") || rawAuthority.includes("]")) return null;
+  const rawHostPort = rawAuthority.split(":");
+  if (rawHostPort.length > 2) return null;
+  if (rawHostPort.length === 2 && rawHostPort[1] !== "443") return null;
+  const rawHost = rawHostPort[0].toLowerCase();
+  if (isDisallowedHost(rawHost, normSelf)) return null;
+
   let u;
   try { u = new URL(s); } catch { return null; }
   if (u.protocol !== "https:") return null;
   if (u.username || u.password) return null;
   if (u.port && u.port !== "443") return null;
   const host = u.hostname.toLowerCase();
-  if (!host || !host.includes(".") || host.endsWith(".")) return null;
-  if (host.includes(":") || host.startsWith("[")) return null;
-  if (/^\d+(?:\.\d+){1,3}$/.test(host) || /^(?:0x[0-9a-f]+|\d+)$/i.test(host)) return null;
-  if (PRIVATE_HOST_RE.test(host) || METADATA_HOSTS.has(host)) return null;
+  if (isDisallowedHost(host, normSelf)) return null;
   u.hash = "";
   return u.href;
 }
@@ -106,8 +145,50 @@ export function maskWebhookUrl(url) {
   }
 }
 
+// Identify known webhook providers for payload formatting & HTTP-200 business error verification.
+export function webhookProviderKind(webhookUrl) {
+  let host = "";
+  let pathname = "";
+  try {
+    const u = new URL(webhookUrl);
+    host = u.hostname.toLowerCase();
+    pathname = u.pathname;
+  } catch {
+    return "generic";
+  }
+  if (host === "open.feishu.cn" || host === "open.larksuite.com" || host.endsWith(".feishu.cn") || host.endsWith(".larksuite.com")) {
+    return "feishu";
+  }
+  if (host === "oapi.dingtalk.com") return "dingtalk";
+  if (host === "qyapi.weixin.qq.com") return "wecom";
+  if ((host === "discord.com" || host === "discordapp.com") && pathname.startsWith("/api/webhooks/")) return "discord";
+  if (host === "hooks.slack.com") return "slack";
+  return "generic";
+}
+
+// Providers like Feishu/Lark, DingTalk, and WeCom return HTTP 200 even on business errors
+// (e.g. invalid keyword/token). Require explicit zero error code in the parsed JSON body.
+export function isProviderResponseOk(kind, rawText) {
+  if (kind !== "feishu" && kind !== "dingtalk" && kind !== "wecom") return true;
+  if (typeof rawText !== "string" || !rawText.trim()) return false;
+  let data;
+  try { data = JSON.parse(rawText); } catch { return false; }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+
+  if (kind === "feishu") {
+    const hasCode = Object.hasOwn(data, "code");
+    const hasStatus = Object.hasOwn(data, "StatusCode");
+    if (!hasCode && !hasStatus) return false;
+    if (hasCode && data.code !== 0) return false;
+    if (hasStatus && data.StatusCode !== 0) return false;
+    return true;
+  }
+  // DingTalk and WeCom both require errcode === 0
+  return data.errcode === 0;
+}
+
 // Validate PUT /api/my/alerts body against optional existing config state.
-export function validateAlertConfigInput(body, existing = null) {
+export function validateAlertConfigInput(body, existing = null, { selfHost = "" } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return { ok: false, error: "bad_body" };
   }
@@ -144,11 +225,16 @@ export function validateAlertConfigInput(body, existing = null) {
   let webhookUrl = null;
   if (body.clearWebhook === true) {
     webhookAction = "clear";
-  } else if (typeof body.webhookUrl === "string" && body.webhookUrl.trim() !== "") {
-    const clean = validateWebhookUrl(body.webhookUrl);
-    if (!clean) return { ok: false, error: "invalid_webhook_url" };
-    webhookAction = "set";
-    webhookUrl = clean;
+  } else if (body.webhookUrl !== undefined && body.webhookUrl !== null) {
+    if (typeof body.webhookUrl !== "string") {
+      return { ok: false, error: "invalid_webhook_url" };
+    }
+    if (body.webhookUrl.trim() !== "") {
+      const clean = validateWebhookUrl(body.webhookUrl, { selfHost });
+      if (!clean) return { ok: false, error: "invalid_webhook_url" };
+      webhookAction = "set";
+      webhookUrl = clean;
+    }
   }
 
   let enabled;
@@ -171,10 +257,20 @@ export function validateAlertConfigInput(body, existing = null) {
   };
 }
 
+// Within an active cooldown window, only bypass cooldown when:
+//  1) crossing to the opposite side of fair value (e.g. deep/under <-> over/xover), or
+//  2) escalating to a strictly more severe zone (e.g. under -> deep, over -> xover, fair -> mispriced).
+// Staying in the same zone, or de-escalating/oscillating back across an adjacent boundary
+// (e.g. deep -> under or xover -> over), remains suppressed until cooldownHours elapses.
+function canBypassCooldown(prevAlertZone, currentZone) {
+  if (!prevAlertZone || prevAlertZone === currentZone) return false;
+  const prevSide = ZONE_SIDE[prevAlertZone] ?? 0;
+  const curSide = ZONE_SIDE[currentZone] ?? 0;
+  if (prevSide !== 0 && curSide !== 0 && prevSide !== curSide) return true;
+  return (ZONE_SEVERITY[currentZone] ?? 0) > (ZONE_SEVERITY[prevAlertZone] ?? 0);
+}
+
 // Pure zone-crossing & cooldown evaluation across a user's watchlist items.
-// - Entering a different target zone than lastAlertZone triggers immediately (no cooldown block).
-// - Staying in (or whipsawing back into) the same lastAlertZone within cooldownHours is suppressed.
-// - Once cooldownHours has elapsed, re-entry or continued presence in a target zone may trigger again.
 export function evaluateValuationAlerts({ items = [], quotes = {}, zones = DEFAULT_ALERT_ZONES, cooldownHours = DEFAULT_COOLDOWN_HOURS, states = [], now = Date.now() } = {}) {
   const nowMs = typeof now === "number" ? now : Date.parse(now);
   const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
@@ -200,7 +296,9 @@ export function evaluateValuationAlerts({ items = [], quotes = {}, zones = DEFAU
       continue;
     }
     evaluated++;
-    const prev = stateMap.get(item.id) || null;
+    const rawPrev = stateMap.get(item.id) || null;
+    // Ignore stale state if the item's symbol was replaced in place.
+    const prev = rawPrev && (!rawPrev.symbol || rawPrev.symbol === item.symbol) ? rawPrev : null;
     const prevZone = prev?.lastZone || null;
     const lastAlertZone = prev?.lastAlertZone || null;
     const lastAlertAt = prev?.lastAlertAt || null;
@@ -244,7 +342,7 @@ export function evaluateValuationAlerts({ items = [], quotes = {}, zones = DEFAU
     const lastAlertMs = lastAlertAt ? Date.parse(lastAlertAt) : NaN;
     const withinCooldown = Number.isFinite(lastAlertMs) && (safeNowMs - lastAlertMs) < cooldownMs;
 
-    if (lastAlertZone === z.key && withinCooldown) {
+    if (lastAlertZone && withinCooldown && !canBypassCooldown(lastAlertZone, z.key)) {
       suppressed.push({
         ...entry,
         reason: "cooldown",
@@ -289,7 +387,9 @@ export function commitAlertStates(nextStates, delivered, nowIso) {
 
 function formatItemLine(item, lang) {
   const zh = lang !== "en";
-  const label = item.name ? `${item.name} (${item.ticker})` : item.ticker;
+  const safeName = clipText(item.name, 40);
+  const safeTicker = clipText(item.ticker || item.symbol, 24);
+  const label = safeName ? `${safeName} (${safeTicker})` : safeTicker;
   const zLabel = zh ? item.zoneLabelZh : item.zoneLabelEn;
   const px = fmtNum(item.price);
   const fair = `${fmtNum(item.fairLow)}–${fmtNum(item.fairHigh)}`;
@@ -319,9 +419,11 @@ function formatItemLine(item, lang) {
 }
 
 // Build structured alert event payload + human-readable bilingual text.
+// Caps rendered lines to MAX_ALERT_ITEMS_IN_TEXT (15) and enforces a strict ceiling under
+// Discord's 2000-char and WeCom's 2048-byte limits.
 export function buildAlertMessage(triggered, { board = null, lang = "zh", triggeredAt = new Date().toISOString(), isTest = false } = {}) {
   const zh = lang !== "en";
-  const boardTitle = board?.name || board?.slug || "";
+  const boardTitle = clipText(board?.name || board?.slug || "", 60);
   if (isTest) {
     const text = zh
       ? `[ValuePort] 测试提醒${boardTitle ? ` · ${boardTitle}` : ""}：Webhook 连接正常。当自选标的落入目标估值区间时，提醒会推送到这里。`
@@ -343,7 +445,22 @@ export function buildAlertMessage(triggered, { board = null, lang = "zh", trigge
   const footer = zh
     ? "提示：不是买卖信号，请先复核估值假设。"
     : "Note: Not a buy/sell signal — re-check your valuation assumptions first.";
-  const lines = [header, ...triggered.map((it) => formatItemLine(it, lang)), footer];
+  const overflowLine = (n) => (zh ? `…其余 ${n} 只标的请在看板查看` : `…and ${n} more — view on your board`);
+
+  const itemLines = [];
+  const cap = Math.min(triggered.length, MAX_ALERT_ITEMS_IN_TEXT);
+  for (let i = 0; i < cap; i++) {
+    const line = formatItemLine(triggered[i], lang);
+    const remainingAfter = triggered.length - (i + 1);
+    const candidate = [header, ...itemLines, line, ...(remainingAfter > 0 ? [overflowLine(remainingAfter)] : []), footer].join("\n");
+    if (itemLines.length > 0 && (candidate.length > MAX_ALERT_TEXT_CHARS || utf8Bytes(candidate) > MAX_ALERT_TEXT_BYTES)) {
+      break;
+    }
+    itemLines.push(line);
+  }
+
+  const omitted = triggered.length - itemLines.length;
+  const lines = [header, ...itemLines, ...(omitted > 0 ? [overflowLine(omitted)] : []), footer];
 
   return {
     event: "valuation_zone_alert",
@@ -358,26 +475,17 @@ export function buildAlertMessage(triggered, { board = null, lang = "zh", trigge
 
 // Adapt JSON body for popular chat webhook hosts while preserving full structured JSON for generic webhooks.
 export function formatWebhookPayload(webhookUrl, eventPayload) {
-  let host = "";
-  let pathname = "";
-  try {
-    const u = new URL(webhookUrl);
-    host = u.hostname.toLowerCase();
-    pathname = u.pathname;
-  } catch {
-    return eventPayload;
-  }
-
-  if (host === "open.feishu.cn" || host === "open.larksuite.com" || host.endsWith(".feishu.cn") || host.endsWith(".larksuite.com")) {
+  const kind = webhookProviderKind(webhookUrl);
+  if (kind === "feishu") {
     return { msg_type: "text", content: { text: eventPayload.text } };
   }
-  if (host === "oapi.dingtalk.com" || host === "qyapi.weixin.qq.com") {
+  if (kind === "dingtalk" || kind === "wecom") {
     return { msgtype: "text", text: { content: eventPayload.text } };
   }
-  if ((host === "discord.com" || host === "discordapp.com") && pathname.startsWith("/api/webhooks/")) {
+  if (kind === "discord") {
     return { content: eventPayload.text };
   }
-  if (host === "hooks.slack.com") {
+  if (kind === "slack") {
     return { text: eventPayload.text };
   }
   return eventPayload;

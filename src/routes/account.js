@@ -119,12 +119,17 @@ export function registerBoardRoutes(app) {
     const v = validateItem(await c.req.json().catch(() => ({})));
     if (!v.ok) return c.json({ ok: false, errors: v.errors }, 400);
     const it = v.value;
+    const itemId = Number(c.req.param("id"));
+    const uid = c.get("uid");
+    const prev = await c.env.DB.prepare("SELECT symbol FROM items WHERE id=? AND user_id=?").bind(itemId, uid).first();
+    if (!prev) return c.json({ ok: false, error: "not found" }, 404);
     const { meta } = await c.env.DB.prepare(
       "UPDATE items SET ticker=?,name=?,symbol=?,fair_low=?,fair_high=?,mos=?,ext=?,sort_order=?,valuations=?,selected_valuation_id=?,updated_at=? WHERE id=? AND user_id=?"
     ).bind(it.ticker, it.name, it.symbol, it.fairLow, it.fairHigh, it.mos, it.ext, it.sortOrder,
       JSON.stringify(it.valuations), it.selectedValuationId, new Date().toISOString(),
-      Number(c.req.param("id")), c.get("uid")).run();
+      itemId, uid).run();
     if (!meta.changes) return c.json({ ok: false, error: "not found" }, 404);
+    if (prev.symbol !== it.symbol) await cleanupItemAlertState(c.env.DB, uid, itemId);
     return c.json({ ok: true });
   });
 

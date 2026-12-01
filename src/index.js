@@ -105,10 +105,10 @@ export default {
     ];
     if (!event?.cron || event.cron === "30 22 * * *") {
       jobs.push(
-        portfolio.runDaily(env),
+        portfolio.runDaily(env).catch((e) => console.error("daily portfolio failed:", e && e.message)),
         refreshIfStale(env).catch((e) => console.error("macro refresh failed:", e && e.message)),
       );
     }
-    ctx.waitUntil(Promise.all(jobs));
+    ctx.waitUntil(Promise.allSettled(jobs));
   },
 };
