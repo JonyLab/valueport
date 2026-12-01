@@ -14,6 +14,7 @@ import { registerBusinessReports } from "./business-report.js";
 import { registerSecEdgar } from "./sec-edgar.js";
 import { registerMacro, refreshIfStale } from "./macro.js";
 import { registerFeedback } from "./feedback.js";
+import { registerAlerts } from "./alerts.js";
 import { fetchLongbridgeAssets } from "./brokers/longbridge-assets.js";
 import { fetchIbkrFlex } from "./brokers/ibkr-flex.js";
 import { fetchTigerAssets } from "./brokers/tiger.js";
@@ -69,6 +70,7 @@ const portfolio = registerPortfolio(app, {
   getQuotes,
 });
 registerBoardRoutes(app);
+const alerts = registerAlerts(app, { getQuotes });
 registerOwnerRoutes(app);
 
 /* ---------- Static HTML & SPA entry routes ---------- */
@@ -98,9 +100,17 @@ app.all("*", (c) => {
 
 export default {
   fetch: (req, env, ctx) => app.fetch(req, env, ctx),
-  // 每日：同步券商账户 + 记资产快照；宏观序列超过 7 天没刷新就顺带刷新一次
-  scheduled: (event, env, ctx) => ctx.waitUntil(Promise.all([
-    portfolio.runDaily(env),
-    refreshIfStale(env).catch((e) => console.error("macro refresh failed:", e && e.message)),
-  ])),
+  // 每小时：检查已开启主动提醒用户的估值区间触发；每日 UTC 22:30：同时同步券商账户、记资产快照、按需刷新宏观序列
+  scheduled: (event, env, ctx) => {
+    const jobs = [
+      alerts.runScheduled(env).catch((e) => console.error("valuation alerts failed:", e && e.message)),
+    ];
+    if (!event?.cron || event.cron === "30 22 * * *") {
+      jobs.push(
+        portfolio.runDaily(env).catch((e) => console.error("daily portfolio failed:", e && e.message)),
+        refreshIfStale(env).catch((e) => console.error("macro refresh failed:", e && e.message)),
+      );
+    }
+    ctx.waitUntil(Promise.allSettled(jobs));
+  },
 };

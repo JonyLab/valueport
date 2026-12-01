@@ -22,6 +22,7 @@ import { ri, setNum, mountStockLogo } from "/shared/dom.js";
 import { LOCAL_KEYS, SESSION_KEYS, boardCacheKey, pfCacheKey } from "/shared/storage-keys.js";
 import { fmtBig, fmtPx, niceStep, fdSeries, fdMoney, fdLast, fdDerive, fdBarLine, fdBars, fdLineChart, fdSpark, fdRange, fdChartWrap, aiSparkEl as _aiSparkEl, financialsTable } from "/shared/board/charts.js";
 import { mountAiSettings } from "/shared/board/ai-settings.js";
+import { mountAlertSettings } from "/shared/board/alert-settings.js";
 import { renderSecEarningsPanel } from "/shared/board/sec-earnings-ui.js";
 
 applyI18n(); // 静态文案先按当前语言渲染
@@ -2129,6 +2130,7 @@ document.getElementById("btnLogout").addEventListener("click", async () => {
 
 /* ---------- 主人模式初始化 ---------- */
 function initOwner(settings) {
+  mountAlertSettings();
   mountAiSettings();
   mountJevSettings(document.getElementById("jevCfgBody"), LANG);
   const zh = LANG === "zh";
