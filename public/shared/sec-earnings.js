@@ -1,6 +1,7 @@
 // Pure isomorphic SEC EDGAR earnings extraction, delta calculation, and valuation calibration logic.
 // Zero DOM / browser-only dependencies — shared across Worker (src/) and browser UI (public/shared/).
-import { ZONES, SEG, computeAnchors, priceToPhi, hasFairRange } from "./core.js";
+import { hasFairRange } from "./core.js";
+import { zoneOfPrice } from "./valuation-alerts.js";
 
 const DATE_RX = /^\d{4}-\d{2}-\d{2}$/;
 const ACCN_RX = /^\d{10}-\d{2}-\d{6}$/;
@@ -107,7 +108,9 @@ export function parseUsTicker(raw) {
     return { isUs: false, market: s.length === 5 ? "hk" : "cn", ticker: "", secTicker: "", altTickers: [] };
   }
   let ticker = "";
-  if (/^us[A-Za-z][A-Za-z0-9.-]{0,15}$/.test(s)) {
+  // ValuePort internal US symbols always use lowercase "us" + uppercase ticker (e.g. "usAAPL", "usUSB").
+  // Lowercase bare tickers like "usb", "usm", "uso", "usfd" must NOT be stripped of their "us" prefix.
+  if (/^us[A-Z][A-Za-z0-9.-]{0,15}$/.test(s)) {
     ticker = s.slice(2).toUpperCase();
   } else if (/^[A-Za-z][A-Za-z0-9.-]{0,15}$/.test(s)) {
     ticker = s.toUpperCase();
@@ -308,6 +311,21 @@ function periodRankForCurrent(periodType) {
   return { quarter: 4, annual: 3, ytd_9m: 2, ytd_6m: 1, instant: 4 }[periodType] || 0;
 }
 
+function findPriorByTargetDays(observations, current, minDays, maxDays, idealDays) {
+  const candidates = observations.filter(
+    (o) => o.taxonomy === current.taxonomy
+      && o.tag === current.tag
+      && o.unit === current.unit
+      && o.periodType === current.periodType
+      && o.end < current.end
+  );
+  const matches = candidates
+    .map((o) => ({ o, gap: daysBetween(o.end, current.end) }))
+    .filter(({ gap }) => gap >= minDays && gap <= maxDays)
+    .sort((a, b) => Math.abs(a.gap - idealDays) - Math.abs(b.gap - idealDays));
+  return matches[0]?.o || null;
+}
+
 function pickLatestAndComparatives(observations) {
   if (!observations.length) return null;
   // Choose primary currency/unit from the newest observation overall.
@@ -317,17 +335,9 @@ function pickLatestAndComparatives(observations) {
     || b.filed.localeCompare(a.filed)
   );
   const current = sorted[0];
-  const sameUnitAndType = observations.filter((o) => o.unit === current.unit && o.periodType === current.periodType && o.end < current.end);
-  const findByTargetDays = (minDays, maxDays, idealDays) => {
-    const matches = sameUnitAndType
-      .map((o) => ({ o, gap: daysBetween(o.end, current.end) }))
-      .filter(({ gap }) => gap >= minDays && gap <= maxDays)
-      .sort((a, b) => Math.abs(a.gap - idealDays) - Math.abs(b.gap - idealDays));
-    return matches[0]?.o || null;
-  };
-  const priorYoY = findByTargetDays(330, 400, 365);
+  const priorYoY = findPriorByTargetDays(observations, current, 330, 400, 365);
   const priorQoQ = (current.periodType === "quarter" || current.periodType === "instant")
-    ? findByTargetDays(70, 120, 91)
+    ? findPriorByTargetDays(observations, current, 70, 120, 91)
     : null;
   return { current, priorYoY, priorQoQ };
 }
@@ -422,8 +432,13 @@ export function extractXbrlMetrics(companyFacts, cik, filings = []) {
     obsByKey[def.key] = obsList;
     const picked = pickLatestAndComparatives(obsList);
     if (!picked) continue;
-    const yoy = computeDelta(picked.current.value, picked.priorYoY?.value);
-    const qoq = computeDelta(picked.current.value, picked.priorQoQ?.value);
+    // CapEx is occasionally reported as a negative cash outflow; compute YoY/QoQ growth on outflow
+    // magnitude so table deltas agree with capex_surge rules while preserving raw reported values.
+    const deltaVal = def.key === "capex"
+      ? (obs) => (obs ? Math.abs(obs.value) : undefined)
+      : (obs) => obs?.value;
+    const yoy = computeDelta(deltaVal(picked.current), deltaVal(picked.priorYoY));
+    const qoq = computeDelta(deltaVal(picked.current), deltaVal(picked.priorQoQ));
     metrics.push({
       key: def.key,
       isDerived: false,
@@ -444,6 +459,31 @@ export function extractXbrlMetrics(companyFacts, cik, filings = []) {
       },
     });
   }
+  // When OCF reports YTD (e.g. 9M YTD in Q3 10-Q) while Net Income picked standalone 3M Q3,
+  // preserve an apples-to-apples Net Income observation matching OCF's exact periodType & end date.
+  const ocfMetric = metrics.find((m) => m.key === "ocf");
+  const niMetric = metrics.find((m) => m.key === "netIncome");
+  if (ocfMetric?.current && niMetric?.current
+    && (niMetric.periodType !== ocfMetric.periodType || niMetric.current.end !== ocfMetric.current.end)) {
+    const niObsList = obsByKey.netIncome || [];
+    const matched = niObsList.find(
+      (o) => o.periodType === ocfMetric.periodType && o.end === ocfMetric.current.end && o.unit === ocfMetric.unit
+    );
+    if (matched) {
+      const matchedPrior = findPriorByTargetDays(niObsList, matched, 330, 400, 365);
+      const matchedYoy = computeDelta(matched.value, matchedPrior?.value);
+      niMetric.alignedWithOcf = {
+        periodType: matched.periodType,
+        current: cleanObs(matched),
+        priorYoY: cleanObs(matchedPrior),
+        derived: {
+          yoyChange: matchedYoy.change,
+          yoyPct: matchedYoy.pct,
+          yoySignFlip: matchedYoy.signFlip,
+        },
+      };
+    }
+  }
   const fcf = buildDerivedFcfMetric(obsByKey.ocf || [], obsByKey.capex || []);
   if (fcf) {
     // Insert derived FCF immediately after capex so cash-flow metrics stay grouped.
@@ -462,13 +502,9 @@ export function pendulumZoneOf({ fairLow, fairHigh, mos, ext, price, scenarioMod
     ext: Number(ext) || 0,
     scenarioMode,
   };
-  const p = Number(price) || 0;
   if (!hasFairRange(cfg)) return "unvalued";
-  if (!(p > 0) || !(cfg.mos > 0 && cfg.mos < 100 && cfg.ext > 0)) return "unknown";
-  const anchors = computeAnchors(cfg);
-  const phi = priceToPhi(anchors, p);
-  const idx = Math.min(ZONES.length - 1, Math.max(0, Math.floor(phi / SEG)));
-  return ZONES[idx]?.key || "fair";
+  const z = zoneOfPrice(cfg, price);
+  return z ? z.key : "unknown";
 }
 
 function metricMap(metrics) {
@@ -540,14 +576,26 @@ export function evaluateEarningsCalibration(metrics, filings, valuationContext =
     }
   }
 
-  // 3. OCF vs Net Income quality divergence
+  // 3. OCF vs Net Income quality divergence (strictly require aligned periodType and end date)
   const ni = byKey.netIncome;
   if (ocf?.current) {
     const ocfPct = ocf.derived?.yoyPct;
-    const niPositiveOrGrowing = ni?.current && ni.current.value > 0 && (ni.derived?.yoyPct == null || ni.derived.yoyPct >= 0);
-    if (ocf.current.value < 0 && ni?.current && ni.current.value > 0) {
+    const samePeriod = (candidate) => Boolean(
+      candidate?.current
+      && candidate.periodType === ocf.periodType
+      && (!ocf.current.end || !candidate.current.end || candidate.current.end === ocf.current.end)
+    );
+    const alignedNi = samePeriod(ni)
+      ? ni
+      : (samePeriod(ni?.alignedWithOcf) ? ni.alignedWithOcf : null);
+    const niPositiveOrGrowing = Boolean(
+      alignedNi?.current
+      && alignedNi.current.value > 0
+      && (alignedNi.derived?.yoyPct == null || alignedNi.derived.yoyPct >= 0)
+    );
+    if (alignedNi && ocf.current.value < 0 && alignedNi.current.value > 0) {
       anomalies.push({ code: "ocf_divergence", severity: "high", ...anomalyEvidence(ocf) });
-    } else if (niPositiveOrGrowing && typeof ocfPct === "number" && ocfPct <= -20) {
+    } else if (alignedNi && niPositiveOrGrowing && typeof ocfPct === "number" && ocfPct <= -20) {
       anomalies.push({ code: "ocf_divergence", severity: "high", ...anomalyEvidence(ocf) });
     } else if (typeof ocfPct === "number" && ocfPct <= -25) {
       anomalies.push({ code: "ocf_sharp_drop", severity: "medium", ...anomalyEvidence(ocf) });

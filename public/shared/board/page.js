@@ -1094,10 +1094,16 @@ function renderDetail(item, initialTab = "val") {
     ...(owner ? [{ label: t("d_tab_sec"), kind: "sec" }] : []),
   ];
   const tabEls = [], panelEls = [];
-  let secLoaded = false;
+  let secLoadedKey = null;
+  const secKey = () => {
+    const sc = selectedCard(item.cfg);
+    return [item.id, item.cfg.fairLow, item.cfg.fairHigh, item.cfg.mos, item.cfg.ext, item.cfg.selectedValuationId || "", sc?.scenarioMode || "", sc?.updatedAt || "", sc?.reviewedAt || ""].join("|");
+  };
   const loadSecIfNeeded = () => {
-    if (!owner || secLoaded) return;
-    secLoaded = true;
+    if (!owner) return;
+    const key = secKey();
+    if (secLoadedKey === key) return;
+    secLoadedKey = key;
     renderSecEarningsPanel(item, panelOf("sec"), { onGoValuation: () => tabEls[0]?.click() });
   };
   defs.forEach((d) => {

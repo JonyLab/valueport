@@ -7,6 +7,7 @@ import {
   extractRecentFilings,
   extractXbrlMetrics,
   computeDelta,
+  pendulumZoneOf,
   evaluateEarningsCalibration,
   formatSecMoney,
   formatPeriodLabel,
@@ -14,6 +15,7 @@ import {
   formatCalibrationReason,
 } from "../public/shared/sec-earnings.js";
 import {
+  isSafeSecUrl,
   validateSecAiReq,
   buildSecAiPrompt,
   parseSecAiSummary,
@@ -117,10 +119,15 @@ function sampleCompanyFacts() {
 }
 
 describe("parseUsTicker & SEC URL builders", () => {
-  it("parses US symbols and bare tickers, normalizing dots to SEC hyphens", () => {
+  it("parses US symbols and bare tickers, normalizing dots to SEC hyphens without truncating lowercase us* tickers", () => {
     expect(parseUsTicker("usAAPL")).toMatchObject({ isUs: true, market: "us", ticker: "AAPL", secTicker: "AAPL" });
+    expect(parseUsTicker("usUSB")).toMatchObject({ isUs: true, market: "us", ticker: "USB", secTicker: "USB" });
     expect(parseUsTicker("usBRK.B")).toMatchObject({ isUs: true, ticker: "BRK.B", secTicker: "BRK-B", altTickers: ["BRK-B", "BRK.B"] });
     expect(parseUsTicker("msft")).toMatchObject({ isUs: true, ticker: "MSFT", secTicker: "MSFT" });
+    expect(parseUsTicker("usb")).toMatchObject({ isUs: true, ticker: "USB", secTicker: "USB" });
+    expect(parseUsTicker("usm")).toMatchObject({ isUs: true, ticker: "USM", secTicker: "USM" });
+    expect(parseUsTicker("uso")).toMatchObject({ isUs: true, ticker: "USO", secTicker: "USO" });
+    expect(parseUsTicker("usfd")).toMatchObject({ isUs: true, ticker: "USFD", secTicker: "USFD" });
   });
 
   it("identifies non-US symbols cleanly without throwing", () => {
@@ -195,15 +202,25 @@ describe("extractRecentFilings & extractXbrlMetrics", () => {
     expect(byKey.cash.derived.qoqPct).toBeCloseTo(28.79, 1);
   });
 
-  it("handles negative-reported CapEx cleanly in derived FCF while preserving raw value", () => {
+  it("handles negative-reported CapEx consistently across metric table YoY%, derived FCF, and capex_surge", () => {
     const facts = {
       facts: {
         "us-gaap": {
           NetCashProvidedByUsedInOperatingActivities: {
-            units: { USD: [{ start: "2025-01-01", end: "2025-12-31", val: 1000, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-01", accn: "0000000001-26-000001" }] },
+            units: {
+              USD: [
+                { start: "2024-01-01", end: "2024-12-31", val: 950, fy: 2024, fp: "FY", form: "10-K", filed: "2025-02-01", accn: "0000000001-25-000001" },
+                { start: "2025-01-01", end: "2025-12-31", val: 1000, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-01", accn: "0000000001-26-000001" },
+              ],
+            },
           },
           PaymentsToAcquirePropertyPlantAndEquipment: {
-            units: { USD: [{ start: "2025-01-01", end: "2025-12-31", val: -300, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-01", accn: "0000000001-26-000001" }] },
+            units: {
+              USD: [
+                { start: "2024-01-01", end: "2024-12-31", val: -200, fy: 2024, fp: "FY", form: "10-K", filed: "2025-02-01", accn: "0000000001-25-000001" },
+                { start: "2025-01-01", end: "2025-12-31", val: -300, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-01", accn: "0000000001-26-000001" },
+              ],
+            },
           },
         },
       },
@@ -211,7 +228,41 @@ describe("extractRecentFilings & extractXbrlMetrics", () => {
     const metrics = extractXbrlMetrics(facts, "0000000001", []);
     const byKey = Object.fromEntries(metrics.map((m) => [m.key, m]));
     expect(byKey.capex.current.value).toBe(-300); // exact raw value preserved
+    expect(byKey.capex.priorYoY.value).toBe(-200);
+    expect(byKey.capex.derived.yoyPct).toBe(50); // +50% outflow growth
     expect(byKey.fcf.current.value).toBe(700); // OCF - |CapEx|
+    const cal = evaluateEarningsCalibration(metrics, [], { fairLow: 10, fairHigh: 20, mos: 20, ext: 30, price: 15 });
+    const surge = cal.anomalies.find((a) => a.code === "capex_surge");
+    expect(surge).toBeTruthy();
+    expect(surge.deltaPct).toBe(50);
+  });
+
+  it("isolates cross-tag comparatives so incompatible debt tags do not distort YoY%", () => {
+    const facts = {
+      facts: {
+        "us-gaap": {
+          LongTermDebt: {
+            units: {
+              USD: [
+                { end: "2025-12-31", val: 50000000000, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-01", accn: "0000000001-26-000001" },
+              ],
+            },
+          },
+          ShortTermBorrowings: {
+            units: {
+              USD: [
+                { end: "2024-12-31", val: 1000000000, fy: 2024, fp: "FY", form: "10-K", filed: "2025-02-01", accn: "0000000001-25-000001" },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const metrics = extractXbrlMetrics(facts, "0000000001", []);
+    const debt = metrics.find((m) => m.key === "debt");
+    expect(debt.tag).toBe("LongTermDebt");
+    expect(debt.priorYoY).toBeNull();
+    expect(debt.derived.yoyPct).toBeNull();
   });
 
   it("handles zero prior denominator safely in computeDelta", () => {
@@ -268,6 +319,53 @@ describe("evaluateEarningsCalibration", () => {
     expect(cal.anomalies.map((a) => a.code)).toContain("revenue_acceleration");
   });
 
+  it("does not emit false ocf_divergence across mismatched periods (9M YTD OCF vs 3M Q3 Net Income), but does when periods align", () => {
+    const mismatched = [
+      { key: "ocf", unit: "USD", periodType: "ytd_9m", current: { value: 65e9, end: "2025-06-28", form: "10-Q", filed: "2025-08-01", accn: baseFiling.accessionNumber, filingUrl: baseFiling.filingUrl }, priorYoY: { value: 91e9 }, derived: { yoyPct: -28.57 } },
+      { key: "netIncome", unit: "USD", periodType: "quarter", current: { value: 23e9, end: "2025-06-28", form: "10-Q", filed: "2025-08-01", accn: baseFiling.accessionNumber, filingUrl: baseFiling.filingUrl }, priorYoY: { value: 21e9 }, derived: { yoyPct: 9.52 } },
+    ];
+    const calMismatch = evaluateEarningsCalibration(mismatched, [baseFiling], { fairLow: 180, fairHigh: 230, mos: 20, ext: 30, price: 205, valuedAt: "2025-08-10" });
+    expect(calMismatch.anomalies.map((a) => a.code)).not.toContain("ocf_divergence");
+    expect(calMismatch.anomalies.map((a) => a.code)).toContain("ocf_sharp_drop");
+
+    // When extractXbrlMetrics finds aligned 9M YTD Net Income alongside 3M Q3 Net Income, ocf_divergence triggers cleanly
+    const alignedFacts = {
+      facts: {
+        "us-gaap": {
+          NetCashProvidedByUsedInOperatingActivities: {
+            units: {
+              USD: [
+                { start: "2023-10-01", end: "2024-06-29", val: 91e9, fy: 2024, fp: "Q3", form: "10-Q", filed: "2024-08-02", accn: "0000320193-24-000081" },
+                { start: "2024-09-29", end: "2025-06-28", val: 65e9, fy: 2025, fp: "Q3", form: "10-Q", filed: "2025-08-01", accn: "0000320193-25-000080" },
+              ],
+            },
+          },
+          NetIncomeLoss: {
+            units: {
+              USD: [
+                { start: "2024-03-31", end: "2024-06-29", val: 21e9, fy: 2024, fp: "Q3", form: "10-Q", filed: "2024-08-02", accn: "0000320193-24-000081" },
+                { start: "2025-03-30", end: "2025-06-28", val: 23e9, fy: 2025, fp: "Q3", form: "10-Q", filed: "2025-08-01", accn: "0000320193-25-000080" },
+                { start: "2023-10-01", end: "2024-06-29", val: 79e9, fy: 2024, fp: "Q3", form: "10-Q", filed: "2024-08-02", accn: "0000320193-24-000081" },
+                { start: "2024-09-29", end: "2025-06-28", val: 84e9, fy: 2025, fp: "Q3", form: "10-Q", filed: "2025-08-01", accn: "0000320193-25-000080" },
+              ],
+            },
+          },
+        },
+      },
+    };
+    const extracted = extractXbrlMetrics(alignedFacts, CIK, [baseFiling]);
+    const calAligned = evaluateEarningsCalibration(extracted, [baseFiling], { fairLow: 180, fairHigh: 230, mos: 20, ext: 30, price: 205, valuedAt: "2025-08-10" });
+    expect(calAligned.anomalies.map((a) => a.code)).toContain("ocf_divergence");
+    expect(calAligned.status).toBe("review_needed");
+  });
+
+  it("aligns pendulumZoneOf boundary at price === fairHigh to fair and supports single-point valuations", () => {
+    expect(pendulumZoneOf({ fairLow: 180, fairHigh: 230, mos: 20, ext: 30, price: 230 })).toBe("fair");
+    expect(pendulumZoneOf({ fairLow: 180, fairHigh: 230, mos: 20, ext: 30, price: 180 })).toBe("fair");
+    expect(pendulumZoneOf({ fairLow: 180, fairHigh: 230, mos: 20, ext: 30, price: 230.01 })).toBe("over");
+    expect(pendulumZoneOf({ fairLow: 200, fairHigh: 200, mos: 20, ext: 30, price: 200, scenarioMode: "single" })).toBe("fair");
+  });
+
   it("formats bilingual labels, money, anomalies, and calibration reasons", () => {
     expect(formatSecMoney(94036000000, "USD", "en")).toBe("$94.04B");
     expect(formatSecMoney(1.57, "USD/shares", "zh")).toBe("$1.57");
@@ -286,11 +384,19 @@ describe("SEC AI synthesis grounding & citation verification", () => {
     metrics: extractXbrlMetrics(sampleCompanyFacts(), CIK, extractRecentFilings(sampleSubmissions(), CIK)),
   };
 
-  it("validates SEC URLs and rejects smuggled external links", () => {
+  it("validates SEC URLs strictly and rejects external, traversal, query, fragment, or accession-mismatched links", () => {
     expect(validateSecAiReq(validReq)).toBeNull();
+    const accn = "0000320193-25-000079";
+    expect(isSafeSecUrl("https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl-20250927.htm", accn)).toBe(true);
+    expect(isSafeSecUrl("https://evil.example/fake.htm", accn)).toBe(false);
+    expect(isSafeSecUrl("https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/../other.htm", accn)).toBe(false);
+    expect(isSafeSecUrl("https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl.htm?x=1", accn)).toBe(false);
+    expect(isSafeSecUrl("https://www.sec.gov/Archives/edgar/data/320193/000032019325000079/aapl.htm#top", accn)).toBe(false);
+    expect(isSafeSecUrl("https://www.sec.gov/Archives/edgar/data/320193/999999999999999999/aapl.htm", accn)).toBe(false);
+
     const evil = {
       ...validReq,
-      filings: [{ form: "10-K", filingDate: "2025-10-31", accessionNumber: "0000320193-25-000079", filingUrl: "https://evil.example/fake.htm" }],
+      filings: [{ form: "10-K", filingDate: "2025-10-31", accessionNumber: accn, filingUrl: "https://evil.example/fake.htm" }],
       metrics: [],
     };
     expect(validateSecAiReq(evil)).toBe("valid SEC filings required");

@@ -11,16 +11,23 @@ import {
 
 const VERDICTS = new Set(["review_needed", "watch", "aligned"]);
 const ACCN_RX = /^\d{10}-\d{2}-\d{6}$/;
-const SEC_ARCHIVE_PREFIX = "https://www.sec.gov/Archives/edgar/data/";
+const SEC_ARCHIVE_URL_RX = /^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/\d{1,10}\/(\d{18})\/[A-Za-z0-9._-]{1,180}$/;
 
-function isSafeSecUrl(url) {
-  return typeof url === "string" && url.startsWith(SEC_ARCHIVE_PREFIX) && url.length <= 260 && !/\s/.test(url);
+export function isSafeSecUrl(url, accn = "") {
+  if (typeof url !== "string" || url.length > 260 || url.includes("..")) return false;
+  const m = SEC_ARCHIVE_URL_RX.exec(url);
+  if (!m) return false;
+  if (accn) {
+    if (!ACCN_RX.test(accn)) return false;
+    if (m[1] !== accn.replace(/-/g, "")) return false;
+  }
+  return true;
 }
 
 export function collectAllowedCitations(body) {
   const map = new Map();
   const add = (accn, form, filingDate, filingUrl) => {
-    if (!ACCN_RX.test(accn || "") || !isSafeSecUrl(filingUrl)) return;
+    if (!ACCN_RX.test(accn || "") || !isSafeSecUrl(filingUrl, accn)) return;
     if (!map.has(accn)) {
       map.set(accn, {
         accn,
@@ -150,6 +157,7 @@ export function parseSecAiSummary(text, allowedCitations) {
 
 export function registerSecEarningsAi(app, runChat) {
   app.post("/api/my/ai/sec-earnings", async (c) => {
+    c.header("Cache-Control", "no-store");
     const body = await c.req.json().catch(() => null);
     const err = validateSecAiReq(body);
     if (err) return c.json({ error: err }, 400);

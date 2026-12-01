@@ -1,6 +1,7 @@
 // Source-grounded SEC EDGAR client and authenticated earnings delta radar endpoints.
 // Fetches official SEC company_tickers.json, submissions, and XBRL companyfacts with edge caching.
 import {
+  utcToday,
   readBoundedText,
   edgeCacheMatch,
   edgeCacheJsonResponse,
@@ -16,22 +17,32 @@ import {
   evaluateEarningsCalibration,
 } from "../public/shared/sec-earnings.js";
 
-const DEFAULT_SEC_USER_AGENT = "ValuePort/1.0 (https://github.com/JonyLab/valueport)";
+// SEC Fair Access Policy requires an identifying User-Agent with contact information.
+const DEFAULT_SEC_USER_AGENT = "ValuePort/1.0 (valueport@jonylab.dev; https://github.com/JonyLab/valueport)";
 const SEC_HOSTS = new Set(["www.sec.gov", "data.sec.gov"]);
 const TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
 const TICKERS_CACHE_KEY = "https://sec-edgar.internal/tickers/v1";
 const TICKERS_TTL_SEC = 7 * 86400;
 const RADAR_TTL_SEC = 3600;
+export const SEC_NEGATIVE_TTL_SEC = 600; // 10 min negative cache for not_found / missing XBRL
+export const SEC_DAILY_LIMIT = 120;
+export const SEC_REFRESH_DAILY_LIMIT = 20;
+const SEC_USAGE_KEY = "_sec_usage";
+const SEC_REFRESH_USAGE_KEY = "_sec_refresh_usage";
 const MAX_TICKERS_BYTES = 4 * 1024 * 1024;
-const MAX_SUBMISSIONS_BYTES = 6 * 1024 * 1024;
-const MAX_FACTS_BYTES = 24 * 1024 * 1024;
+const MAX_SUBMISSIONS_BYTES = 4 * 1024 * 1024;
+// Keep XBRL companyfacts bounded to 12 MiB so JSON.parse (~3-5x heap expansion) stays safely
+// within Cloudflare Workers' 128 MB isolate memory limit.
+const MAX_FACTS_BYTES = 12 * 1024 * 1024;
 const FETCH_TIMEOUT_MS = 18000;
 
 // Per-isolate ticker map cache keyed by fetchImpl so test mocks remain isolated.
 const tickerMemo = new WeakMap();
 
 export function secUserAgent(env) {
-  const custom = typeof env?.SEC_USER_AGENT === "string" ? env.SEC_USER_AGENT.trim().slice(0, 200) : "";
+  const custom = typeof env?.SEC_USER_AGENT === "string"
+    ? env.SEC_USER_AGENT.replace(/[\r\n\x00-\x1f\x7f]+/g, " ").trim().slice(0, 200)
+    : "";
   return custom || DEFAULT_SEC_USER_AGENT;
 }
 
@@ -197,7 +208,7 @@ export async function fetchSecEarnings(symbolOrTicker, {
   try {
     const entity = await resolveSecTicker(symbolOrTicker, { env, fetchImpl, signal: controller.signal, now, c, useEdgeCache });
     if (!entity) {
-      return {
+      const notFoundPayload = {
         ok: true,
         status: "not_found",
         market: "us",
@@ -210,6 +221,10 @@ export async function fetchSecEarnings(symbolOrTicker, {
         fetchedAt: new Date(now).toISOString(),
         cached: false,
       };
+      if (useEdgeCache && c) {
+        scheduleEdgeCachePut(c, cacheKey, edgeCacheJsonResponse(notFoundPayload, SEC_NEGATIVE_TTL_SEC));
+      }
+      return notFoundPayload;
     }
 
     const subUrl = `https://data.sec.gov/submissions/CIK${entity.cik10}.json`;
@@ -262,8 +277,12 @@ export async function fetchSecEarnings(symbolOrTicker, {
       cached: false,
     };
 
-    if (useEdgeCache && c && xbrlStatus === "ok") {
-      scheduleEdgeCachePut(c, cacheKey, edgeCacheJsonResponse(payload, RADAR_TTL_SEC));
+    if (useEdgeCache && c) {
+      if (xbrlStatus === "ok") {
+        scheduleEdgeCachePut(c, cacheKey, edgeCacheJsonResponse(payload, RADAR_TTL_SEC));
+      } else if (xbrlStatus === "missing" || xbrlStatus === "empty") {
+        scheduleEdgeCachePut(c, cacheKey, edgeCacheJsonResponse(payload, SEC_NEGATIVE_TTL_SEC));
+      }
     }
     return payload;
   } finally {
@@ -290,7 +309,49 @@ const optNum = (raw) => {
   return Number.isFinite(n) && n >= 0 ? n : 0;
 };
 
-export function registerSecEdgar(app, { fetchEarnings = fetchSecEarnings, now = Date.now } = {}) {
+async function takeSecQuota(env, uid, key, limit, nowMs) {
+  if (!env?.DB || !uid) return true;
+  const day = utcToday(nowMs);
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE user_id=? AND key=?").bind(uid, key).first();
+  const [d, n] = row && typeof row.value === "string" ? row.value.split(":") : [];
+  const used = d === day ? Number(n) || 0 : 0;
+  if (used >= limit) return false;
+  await env.DB.prepare(
+    "INSERT INTO settings (user_id,key,value) VALUES (?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value"
+  ).bind(uid, key, `${day}:${used + 1}`).run();
+  return true;
+}
+
+async function checkSecRateLimit(c, { refresh, dailyLimit, refreshDailyLimit, nowMs }) {
+  const uid = c.get("uid");
+  if (refresh && !(await takeSecQuota(c.env, uid, SEC_REFRESH_USAGE_KEY, refreshDailyLimit, nowMs))) {
+    return c.json({ ok: false, status: "rate_limited", error: "refresh_daily_limit", limit: refreshDailyLimit }, 429);
+  }
+  if (!(await takeSecQuota(c.env, uid, SEC_USAGE_KEY, dailyLimit, nowMs))) {
+    return c.json({ ok: false, status: "rate_limited", error: "daily_limit", limit: dailyLimit }, 429);
+  }
+  return null;
+}
+
+async function lookupMatchedScenarioMode(db, uid, rawSymbolOrTicker) {
+  if (!db || !uid) return undefined;
+  const parsed = parseUsTicker(rawSymbolOrTicker);
+  if (!parsed.isUs) return undefined;
+  const candidates = [String(rawSymbolOrTicker || "").trim(), `us${parsed.ticker}`, parsed.ticker, parsed.secTicker];
+  const row = await db.prepare(
+    "SELECT valuations, selected_valuation_id FROM items WHERE user_id=? AND (LOWER(symbol)=LOWER(?) OR LOWER(symbol)=LOWER(?) OR UPPER(ticker)=UPPER(?) OR UPPER(ticker)=UPPER(?)) LIMIT 1"
+  ).bind(uid, candidates[0], candidates[1], candidates[2], candidates[3]).first().catch(() => null);
+  if (!row) return undefined;
+  const item = rowToItem(row);
+  return (item.valuations || []).find((v) => v.id === item.selectedValuationId)?.scenarioMode;
+}
+
+export function registerSecEdgar(app, {
+  fetchEarnings = fetchSecEarnings,
+  now = Date.now,
+  dailyLimit = SEC_DAILY_LIMIT,
+  refreshDailyLimit = SEC_REFRESH_DAILY_LIMIT,
+} = {}) {
   // Authenticated per-item SEC earnings radar + valuation assumption calibration
   app.get("/api/my/items/:id/sec-earnings", async (c) => {
     c.header("Cache-Control", "no-store");
@@ -302,9 +363,12 @@ export function registerSecEdgar(app, { fetchEarnings = fetchSecEarnings, now = 
     const item = rowToItem(row);
     const price = optNum(c.req.query("price"));
     const refresh = c.req.query("refresh") === "1";
+    const nowMs = now();
+    const limited = await checkSecRateLimit(c, { refresh, dailyLimit, refreshDailyLimit, nowMs });
+    if (limited) return limited;
     const valuedAt = valuationDateOf(item, row);
     try {
-      const data = await fetchEarnings(item.symbol || item.ticker, { env: c.env, c, now: now(), refresh });
+      const data = await fetchEarnings(item.symbol || item.ticker, { env: c.env, c, now: nowMs, refresh });
       const selectedCard = (item.valuations || []).find((v) => v.id === item.selectedValuationId);
       const calibration = data.status === "ok"
         ? evaluateEarningsCalibration(data.metrics, data.filings, {
@@ -346,6 +410,13 @@ export function registerSecEdgar(app, { fetchEarnings = fetchSecEarnings, now = 
       return c.json({ ok: false, error: "bad ticker" }, 400);
     }
     const refresh = c.req.query("refresh") === "1";
+    const nowMs = now();
+    const limited = await checkSecRateLimit(c, { refresh, dailyLimit, refreshDailyLimit, nowMs });
+    if (limited) return limited;
+    const rawMode = String(c.req.query("scenarioMode") || "").trim();
+    const scenarioMode = (rawMode === "single" || rawMode === "range")
+      ? rawMode
+      : await lookupMatchedScenarioMode(c.env.DB, c.get("uid"), raw);
     const valuationCtx = {
       fairLow: optNum(c.req.query("fairLow")),
       fairHigh: optNum(c.req.query("fairHigh")),
@@ -353,9 +424,10 @@ export function registerSecEdgar(app, { fetchEarnings = fetchSecEarnings, now = 
       ext: optNum(c.req.query("ext")),
       price: optNum(c.req.query("price")),
       valuedAt: String(c.req.query("valuedAt") || "").trim().slice(0, 10),
+      scenarioMode,
     };
     try {
-      const data = await fetchEarnings(raw, { env: c.env, c, now: now(), refresh });
+      const data = await fetchEarnings(raw, { env: c.env, c, now: nowMs, refresh });
       const calibration = data.status === "ok"
         ? evaluateEarningsCalibration(data.metrics, data.filings, valuationCtx)
         : null;

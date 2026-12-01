@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, vi } from "vitest";
-import { env, SELF } from "cloudflare:test";
+import { env, SELF, createExecutionContext, waitOnExecutionContext } from "cloudflare:test";
 import { Hono } from "hono";
-import { registerSecEdgar, fetchSecEarnings } from "../src/sec-edgar.js";
+import { registerSecEdgar, fetchSecEarnings, secUserAgent } from "../src/sec-edgar.js";
 import { registerSecEarningsAi } from "../src/ai/sec-earnings.js";
 
 beforeAll(async () => {
@@ -77,6 +77,8 @@ const FACTS_AAPL = {
           USD: [
             { start: "2024-03-31", end: "2024-06-29", val: 21448000000, fy: 2024, fp: "Q3", form: "10-Q", filed: "2024-08-02", accn: "0000320193-24-000081" },
             { start: "2025-03-30", end: "2025-06-28", val: 23434000000, fy: 2025, fp: "Q3", form: "10-Q", filed: "2025-08-01", accn: "0000320193-25-000080" },
+            { start: "2023-10-01", end: "2024-06-29", val: 79000000000, fy: 2024, fp: "Q3", form: "10-Q", filed: "2024-08-02", accn: "0000320193-24-000081" },
+            { start: "2024-09-29", end: "2025-06-28", val: 84000000000, fy: 2025, fp: "Q3", form: "10-Q", filed: "2025-08-01", accn: "0000320193-25-000080" },
           ],
         },
       },
@@ -102,11 +104,13 @@ function makeSecMockFetch({ factsStatus = 200, subStatus = 200, seenHeaders = []
   });
 }
 
-function makeAuthedApp(uid, fetchImpl, chatRunner = null) {
+function makeAuthedApp(uid, fetchImpl, chatRunner = null, opts = {}) {
   const app = new Hono();
   app.use("/api/my/*", async (c, next) => { c.set("uid", uid); await next(); });
   registerSecEdgar(app, {
-    fetchEarnings: (sym, opts) => fetchSecEarnings(sym, { ...opts, fetchImpl, useEdgeCache: false }),
+    fetchEarnings: (sym, fOpts) => fetchSecEarnings(sym, { ...fOpts, fetchImpl, useEdgeCache: opts.useEdgeCache ?? false }),
+    dailyLimit: opts.dailyLimit,
+    refreshDailyLimit: opts.refreshDailyLimit,
   });
   if (chatRunner) registerSecEarningsAi(app, chatRunner);
   return app;
@@ -236,10 +240,144 @@ describe("SEC EDGAR client & routes with mocked SEC responses", () => {
       }),
     }), env);
     expect(res.status).toBe(200);
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
     const body = await res.json();
     expect(body.summary.verdict).toBe("review_needed");
     expect(body.summary.highlights[0].citation.filingUrl).toBe("https://www.sec.gov/Archives/edgar/data/320193/000032019325000080/aapl-20250628.htm");
     expect(body.summary.risks[1].citation).toBeUndefined();
     expect(runChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects malformed filingUrl in POST /api/my/ai/sec-earnings and sets Cache-Control: no-store", async () => {
+    const runChat = vi.fn();
+    const app = makeAuthedApp(777, makeSecMockFetch(), runChat);
+    const badUrls = [
+      "https://www.sec.gov/Archives/edgar/data/320193/000032019325000080/../secret.htm",
+      "https://www.sec.gov/Archives/edgar/data/320193/000032019325000080/aapl.htm?x=1",
+      "https://www.sec.gov/Archives/edgar/data/320193/000032019325000080/aapl.htm#frag",
+      "https://www.sec.gov/Archives/edgar/data/320193/999999999999999999/aapl.htm",
+    ];
+    for (const filingUrl of badUrls) {
+      const res = await app.fetch(new Request("https://x/api/my/ai/sec-earnings", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          lang: "en",
+          stock: { name: "Apple Inc.", ticker: "AAPL" },
+          filings: [{ form: "10-Q", filingDate: "2025-08-01", accessionNumber: "0000320193-25-000080", filingUrl }],
+          metrics: [],
+        }),
+      }), env);
+      expect(res.status).toBe(400);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+    }
+    expect(runChat).not.toHaveBeenCalled();
+  });
+
+  it("enforces per-user daily rate limit and stricter ?refresh=1 cap with HTTP 429", async () => {
+    const uid = 8801;
+    const mockFetch = makeSecMockFetch();
+    const app = makeAuthedApp(uid, mockFetch, null, { dailyLimit: 3, refreshDailyLimit: 1 });
+
+    // First refresh succeeds (refresh=1/1, daily=1/3)
+    expect((await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL?refresh=1"), env)).status).toBe(200);
+    // Second refresh hits stricter refreshDailyLimit
+    const rRefresh = await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL?refresh=1"), env);
+    expect(rRefresh.status).toBe(429);
+    expect(await rRefresh.json()).toMatchObject({ ok: false, status: "rate_limited", error: "refresh_daily_limit", limit: 1 });
+
+    // Two normal reads succeed (daily=2/3, 3/3)
+    expect((await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env)).status).toBe(200);
+    expect((await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env)).status).toBe(200);
+    // Fourth read exceeds dailyLimit
+    const rDaily = await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env);
+    expect(rDaily.status).toBe(429);
+    expect(await rDaily.json()).toMatchObject({ ok: false, status: "rate_limited", error: "daily_limit", limit: 3 });
+  });
+
+  it("caches negative outcomes (not_found and missing XBRL) in edge cache to protect SEC upstream", async () => {
+    const uid = 8802;
+    const nopeKey = new Request("https://sec-edgar.internal/radar/v1/NOPECACHE");
+    const missKey = new Request("https://sec-edgar.internal/radar/v1/BRK-B");
+    const tickKey = new Request("https://sec-edgar.internal/tickers/v1");
+    await Promise.all([caches.default.delete(nopeKey), caches.default.delete(missKey), caches.default.delete(tickKey)]);
+
+    const mockFetch = makeSecMockFetch({ factsStatus: 404 });
+    const app = makeAuthedApp(uid, mockFetch, null, { useEdgeCache: true });
+
+    const run = async (path) => {
+      const ctx = createExecutionContext();
+      const res = await app.fetch(new Request("https://x" + path), env, ctx);
+      const body = await res.json();
+      await waitOnExecutionContext(ctx);
+      return { res, body };
+    };
+
+    const nf1 = await run("/api/my/sec-earnings/usNOPECACHE");
+    expect(nf1.body).toMatchObject({ status: "not_found", cached: false });
+    const callsAfterNf1 = mockFetch.mock.calls.length;
+    const nf2 = await run("/api/my/sec-earnings/usNOPECACHE");
+    expect(nf2.body).toMatchObject({ status: "not_found", cached: true });
+    expect(mockFetch.mock.calls.length).toBe(callsAfterNf1);
+
+    const m1 = await run("/api/my/sec-earnings/usBRK.B");
+    expect(m1.body).toMatchObject({ status: "ok", xbrlStatus: "missing", cached: false });
+    const callsAfterM1 = mockFetch.mock.calls.length;
+    const m2 = await run("/api/my/sec-earnings/usBRK.B");
+    expect(m2.body).toMatchObject({ status: "ok", xbrlStatus: "missing", cached: true });
+    expect(mockFetch.mock.calls.length).toBe(callsAfterM1);
+
+    await Promise.all([caches.default.delete(nopeKey), caches.default.delete(missKey), caches.default.delete(tickKey)]);
+  });
+
+  it("sanitizes SEC_USER_AGENT control characters and provides Fair Access contact default", () => {
+    expect(secUserAgent({})).toContain("@");
+    expect(secUserAgent({ SEC_USER_AGENT: "MyBot/1.0\r\nX-Injected: evil" })).toBe("MyBot/1.0 X-Injected: evil");
+  });
+
+  it("forwards scenarioMode from matched watchlist item on /api/my/sec-earnings/:ticker", async () => {
+    const uid = 8803;
+    const singleCard = JSON.stringify([{ id: "v1", method: "pe", scenarioMode: "single", inputs: {}, low: 200, high: 200, updatedAt: "2025-11-01" }]);
+    await env.DB.prepare(
+      "INSERT INTO items (user_id,ticker,name,symbol,fair_low,fair_high,mos,ext,sort_order,valuations,selected_valuation_id,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+    ).bind(uid, "AAPL", "Apple", "usAAPL", 200, 200, 20, 30, 0, singleCard, "v1", "2025-11-01T00:00:00Z").run();
+
+    const app = makeAuthedApp(uid, makeSecMockFetch());
+    const res = await app.fetch(new Request("https://x/api/my/sec-earnings/usAAPL?fairLow=200&fairHigh=200&mos=20&ext=30&price=200"), env);
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.calibration.hasFairRange).toBe(true);
+    expect(body.calibration.zone).toBe("fair");
+  });
+
+  it("maps sec_timeout (504), sec_blocked (403->502), sec_response_too_large (502), and sec_redirect_rejected (302->502)", async () => {
+    const uid = 8804;
+    const makeSubErrorFetch = (handler) => vi.fn(async (url) => {
+      if (url === "https://www.sec.gov/files/company_tickers.json") return Response.json(TICKERS_JSON);
+      if (url.startsWith("https://data.sec.gov/submissions/CIK")) return handler();
+      return Response.json(FACTS_AAPL);
+    });
+
+    const timeoutApp = makeAuthedApp(uid, makeSubErrorFetch(() => {
+      const e = new Error("aborted"); e.name = "AbortError"; throw e;
+    }));
+    const r504 = await timeoutApp.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env);
+    expect(r504.status).toBe(504);
+    expect(await r504.json()).toMatchObject({ ok: false, error: "sec_timeout" });
+
+    const blockedApp = makeAuthedApp(uid, makeSubErrorFetch(() => new Response("forbidden", { status: 403 })));
+    const rBlocked = await blockedApp.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env);
+    expect(rBlocked.status).toBe(502);
+    expect(await rBlocked.json()).toMatchObject({ ok: false, error: "sec_blocked" });
+
+    const redirectApp = makeAuthedApp(uid, makeSubErrorFetch(() => new Response(null, { status: 302, headers: { location: "https://evil.example" } })));
+    const rRedir = await redirectApp.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env);
+    expect(rRedir.status).toBe(502);
+    expect(await rRedir.json()).toMatchObject({ ok: false, error: "sec_redirect_rejected" });
+
+    const tooLargeApp = makeAuthedApp(uid, makeSubErrorFetch(() => new Response("x", { status: 200, headers: { "content-length": String(50 * 1024 * 1024) } })));
+    const rLarge = await tooLargeApp.fetch(new Request("https://x/api/my/sec-earnings/usAAPL"), env);
+    expect(rLarge.status).toBe(502);
+    expect(await rLarge.json()).toMatchObject({ ok: false, error: "sec_response_too_large" });
   });
 });

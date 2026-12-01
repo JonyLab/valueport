@@ -12,17 +12,16 @@ import {
   formatCalibrationReason,
 } from "../sec-earnings.js";
 
-const SEC_URL_PREFIX = "https://www.sec.gov/";
+const SEC_SAFE_LINK_RX = /^https:\/\/www\.sec\.gov\/(?:Archives\/edgar\/data\/\d{1,10}\/\d{18}\/[A-Za-z0-9._-]{1,180}|edgar\/browse\/\?CIK=CIK\d{10})$/;
 
 function extLink(href, label, cls = "sec-link") {
-  const a = el("a", cls);
-  if (typeof href === "string" && href.startsWith(SEC_URL_PREFIX)) {
-    a.href = href;
-    a.target = "_blank";
-    a.rel = "noopener noreferrer";
-  } else {
-    a.href = "#";
+  if (typeof href !== "string" || href.includes("..") || !SEC_SAFE_LINK_RX.test(href)) {
+    return el("span", cls, label);
   }
+  const a = el("a", cls);
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
   a.append(document.createTextNode(label), ri("external-link-line"));
   return a;
 }
