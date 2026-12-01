@@ -67,7 +67,7 @@ export function parseFencedJson(text) {
 // 末尾截在半个字符串或半个键值上都能补齐（去掉最后一个不完整的成员，再补上缺的引号和括号）
 export function salvageJson(text) {
   const t = String(text || "");
-  const start = t.search(/\{\s*"(params|picks|business|overall|points|view|summary|widgets)"/);
+  const start = t.search(/\{\s*"(params|picks|business|overall|points|view|summary|widgets|headline)"/);
   if (start < 0) return null;
   let body = t.slice(start).replace(/`{2,3}\s*$/, "");
   try { return JSON.parse(body); } catch { /* 往下修 */ }
