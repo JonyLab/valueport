@@ -40,6 +40,16 @@ crons = ["30 22 * * *", "0 * * * *"]
 [ai]
 binding = "AI"
 
+# PR 预览环境（Cloudflare Worker Previews，非 main 分支自动构建部署）：
+# 绑定独立预览 D1 库 pendulum-db-preview，与生产库完全隔离
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "pendulum-db-preview"
+database_id = "b8ffd4ec-df20-4356-a80d-0d1c64bfec7a"
+
+[previews.ai]
+binding = "AI"
+
 # 仅给 vitest 用：本地测试运行时不支持 Workers AI 绑定，测试环境不带 [ai]（AI 调用走 fetchMock）
 # d1_databases 不会从顶层继承，需在这里重写一遍
 [env.test]
