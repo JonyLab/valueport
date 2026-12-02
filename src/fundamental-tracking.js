@@ -6,15 +6,24 @@
 import { rowToItem } from "./items.js";
 import { utcToday } from "./lib/runtime.js";
 import { fetchSecEarnings } from "./sec-edgar.js";
-import { loadFinancialsForSymbol } from "./routes/market.js";
+import { loadFinancialsForSymbol, getStaticsForSymbols } from "./routes/market.js";
 import { fetchManagementResearch } from "./management-research.js";
 import { createResearchStore, mergeResearchRefresh } from "./management-research-store.js";
-import { deliverWebhook, decryptWebhook, readFundamentalAlertsEnabled } from "./alerts.js";
+import {
+  deliverWebhook,
+  decryptWebhook,
+  readFundamentalAlertsEnabled,
+  readAutoCalibrateEnabled,
+} from "./alerts.js";
 import { parseUsTicker } from "../public/shared/sec-earnings.js";
 import {
   evaluateFundamentalState,
   buildFundamentalAlertMessage,
 } from "../public/shared/fundamental-tracking.js";
+import {
+  autoCalibrateItem,
+  revertValuationRevision,
+} from "../public/shared/valuation/calibrate.js";
 
 export const FUNDAMENTAL_CHECK_DAILY_LIMIT = 15;
 const CHECK_USAGE_KEY = "_fund_check_usage";
@@ -64,6 +73,9 @@ function rowToTrackingState(row) {
   const signalKey = row.signal_key || "";
   const acknowledgedKey = row.acknowledged_key || "";
   const pendingReview = status !== "aligned" && (!acknowledgedKey || acknowledgedKey !== signalKey);
+  const autoCalibration = summary.autoCalibration && typeof summary.autoCalibration === "object"
+    ? summary.autoCalibration
+    : null;
   return {
     itemId: row.item_id,
     symbol: row.symbol,
@@ -85,6 +97,7 @@ function rowToTrackingState(row) {
     anomalies: Array.isArray(summary.anomalies) ? summary.anomalies : [],
     reasons: Array.isArray(summary.reasons) ? summary.reasons : [],
     newsSignals: Array.isArray(summary.newsSignals) ? summary.newsSignals : [],
+    autoCalibration,
   };
 }
 
@@ -105,19 +118,26 @@ async function readUserTrackingStates(db, uid) {
 export async function upsertFundamentalState(db, uid, state, { nowIso = new Date().toISOString(), notified = false, prevState = null } = {}) {
   if (!db || !uid || !state?.itemId) return;
   let newsSignals = Array.isArray(state.newsSignals) ? state.newsSignals.slice(0, 3) : null;
-  if (newsSignals === null) {
-    if (Array.isArray(prevState?.newsSignals)) {
-      newsSignals = prevState.newsSignals.slice(0, 3);
+  let existingParsed = null;
+  if (newsSignals === null || state.autoCalibration === undefined) {
+    if (prevState && (newsSignals !== null || Array.isArray(prevState.newsSignals))) {
+      if (newsSignals === null) newsSignals = prevState.newsSignals.slice(0, 3);
+      if (state.autoCalibration === undefined) existingParsed = { autoCalibration: prevState.autoCalibration || null };
     } else {
       try {
         const existing = await db.prepare("SELECT summary_json FROM fundamental_item_states WHERE user_id=? AND item_id=?").bind(uid, state.itemId).first();
-        const parsed = existing?.summary_json ? JSON.parse(existing.summary_json) : null;
-        newsSignals = Array.isArray(parsed?.newsSignals) ? parsed.newsSignals.slice(0, 3) : [];
+        existingParsed = existing?.summary_json ? JSON.parse(existing.summary_json) : null;
+        if (newsSignals === null) {
+          newsSignals = Array.isArray(existingParsed?.newsSignals) ? existingParsed.newsSignals.slice(0, 3) : [];
+        }
       } catch {
-        newsSignals = [];
+        if (newsSignals === null) newsSignals = [];
       }
     }
   }
+  const autoCalibration = state.autoCalibration !== undefined
+    ? state.autoCalibration
+    : (prevState?.autoCalibration ?? existingParsed?.autoCalibration ?? null);
   // Preserve news-driven "watch" status when a SEC-only sync reports "aligned" while retained news has high-signal items.
   let effectiveStatus = state.status || "aligned";
   if (effectiveStatus === "aligned" && newsSignals.some((n) => n?.highSignal)) {
@@ -127,11 +147,13 @@ export async function upsertFundamentalState(db, uid, state, { nowIso = new Date
     anomalies: (state.anomalies || []).slice(0, 6),
     reasons: (state.reasons || []).slice(0, 4),
     newsSignals,
+    ...(autoCalibration ? { autoCalibration } : {}),
   });
   const lastNotifiedKey = notified ? state.signalKey : (prevState?.lastNotifiedKey || "");
   const lastNotifiedStatus = notified ? effectiveStatus : (prevState?.lastNotifiedStatus || "");
   const lastNotifiedAt = notified ? nowIso : (prevState?.lastNotifiedAt || null);
-  const acknowledgedKey = prevState?.acknowledgedKey || "";
+  const explicitAck = typeof state.acknowledgedKey === "string" && state.acknowledgedKey !== "";
+  const acknowledgedKey = explicitAck ? state.acknowledgedKey : (prevState?.acknowledgedKey || "");
   try {
     await db.prepare(
       `INSERT INTO fundamental_item_states (
@@ -151,13 +173,14 @@ export async function upsertFundamentalState(db, uid, state, { nowIso = new Date
         last_checked_at=excluded.last_checked_at,
         last_notified_key=CASE WHEN ? THEN excluded.last_notified_key ELSE fundamental_item_states.last_notified_key END,
         last_notified_status=CASE WHEN ? THEN excluded.last_notified_status ELSE fundamental_item_states.last_notified_status END,
-        last_notified_at=CASE WHEN ? THEN excluded.last_notified_at ELSE fundamental_item_states.last_notified_at END`
+        last_notified_at=CASE WHEN ? THEN excluded.last_notified_at ELSE fundamental_item_states.last_notified_at END,
+        acknowledged_key=CASE WHEN ? THEN excluded.acknowledged_key ELSE fundamental_item_states.acknowledged_key END`
     ).bind(
       uid, state.itemId, state.symbol || "", effectiveStatus, state.signalKey || "",
       state.sourceKind || "", state.latestLabel || "", state.latestDate || "", state.latestUrl || "",
       summaryJson, state.valuedAt || "", nowIso,
       lastNotifiedKey, lastNotifiedStatus, lastNotifiedAt, acknowledgedKey,
-      notified ? 1 : 0, notified ? 1 : 0, notified ? 1 : 0,
+      notified ? 1 : 0, notified ? 1 : 0, notified ? 1 : 0, explicitAck ? 1 : 0,
     ).run();
   } catch (e) {
     if (!isMissingTableError(e)) console.error("fundamental state upsert failed:", e && e.message);
@@ -171,9 +194,31 @@ export async function cleanupItemFundamentalState(db, uid, itemId) {
   } catch { /* ignore if migration not applied yet */ }
 }
 
+function buildAutoCalCtx(symbol, statics, bundle) {
+  const s = statics || {};
+  const isUs = parseUsTicker(symbol).isUs;
+  const currency = s.currency || (isUs ? "USD" : /^hk/i.test(symbol || "") ? "HKD" : "CNY");
+  const ttm = bundle?.dividends?.ttm;
+  const dpsTtm = typeof ttm === "number" && Number.isFinite(ttm)
+    ? ttm
+    : (ttm && typeof ttm.perShare === "number" && Number.isFinite(ttm.perShare) ? ttm.perShare : undefined);
+  const shares = Number(s.totalShares) || 0;
+  const epsTtm = parseFloat(s.epsTtm);
+  const bps = parseFloat(s.bps);
+  return {
+    currency,
+    ...(shares > 0 ? { shares } : {}),
+    ...(Number.isFinite(epsTtm) && epsTtm > 0 ? { epsTtm } : {}),
+    ...(Number.isFinite(bps) && bps > 0 ? { bps } : {}),
+    ...(dpsTtm !== undefined ? { dpsTtm } : {}),
+    ...(Number.isFinite(bundle?.latest?.netDebt) ? { netDebt: bundle.latest.netDebt } : {}),
+  };
+}
+
 export function registerFundamentalTracking(app, {
   fetchSec = fetchSecEarnings,
   loadFinancials = loadFinancialsForSymbol,
+  loadStatics = getStaticsForSymbols,
   fetchResearch = fetchManagementResearch,
   fetchImpl = fetch,
   now = Date.now,
@@ -195,15 +240,15 @@ export function registerFundamentalTracking(app, {
       }
     }
 
-    // Load financial statements for non-US symbols, or US symbols where SEC XBRL was unavailable
-    if (!parsed.isUs || !secData || secData.status !== "ok" || !secData.metrics?.length) {
-      const [ann, qtr] = await Promise.all([
-        loadFinancials(env, symbol, "annual").catch(() => null),
-        loadFinancials(env, symbol, "quarter").catch(() => null),
-      ]);
-      annualRes = ann;
-      quarterRes = qtr;
-    }
+    // Load annual financials across all markets (provides 3Y CAGR/margins/dividends for auto-calibration),
+    // plus quarterly financials for non-US symbols or US symbols where SEC XBRL was unavailable.
+    const needQuarter = !parsed.isUs || !secData || secData.status !== "ok" || !secData.metrics?.length;
+    const [ann, qtr] = await Promise.all([
+      loadFinancials(env, symbol, "annual").catch(() => null),
+      needQuarter ? loadFinancials(env, symbol, "quarter").catch(() => null) : Promise.resolve(null),
+    ]);
+    annualRes = ann;
+    quarterRes = qtr;
 
     // Source-grounded official IR / earnings news: prefer fresh D1 snapshot; merge refreshes to preserve official IR docs.
     const store = createResearchStore(env.DB);
@@ -238,6 +283,8 @@ export function registerFundamentalTracking(app, {
       secData,
       annualFinancials: annualRes?.financials || null,
       quarterFinancials: quarterRes?.financials || null,
+      latest: annualRes?.latest || null,
+      dividends: annualRes?.dividends || null,
       financialsSource: annualRes?.financialsSource || quarterRes?.financialsSource || "",
       managementResearch,
     };
@@ -246,6 +293,7 @@ export function registerFundamentalTracking(app, {
   async function evaluateAndPersistForUser(env, uid, {
     items,
     bundleBySymbol,
+    staticsBySymbol = {},
     board = null,
     configRow = null,
     notify = false,
@@ -260,14 +308,17 @@ export function registerFundamentalTracking(app, {
       prevRows = await readUserTrackingStates(env.DB, uid);
     } catch (e) {
       if (isMissingTableError(e)) {
-        return { ok: false, error: "fundamental_storage_unavailable", states: [], triggered: [], delivered: false };
+        return { ok: false, error: "fundamental_storage_unavailable", states: [], triggered: [], autoUpdated: [], delivered: false };
       }
       throw e;
     }
     const prevMap = new Map(prevRows.map((r) => [r.itemId, r]));
+    const autoCalOn = await readAutoCalibrateEnabled(env.DB, uid);
+    const lang = configRow?.lang === "en" ? "en" : "zh";
 
     const evaluated = [];
     const toNotify = [];
+    const autoUpdated = [];
     for (const item of items) {
       if (!item?.symbol) continue;
       const bundle = bundleBySymbol.get(item.symbol);
@@ -284,6 +335,63 @@ export function registerFundamentalTracking(app, {
         prevState,
         nowMs,
       });
+
+      // Automatically update selected valuation card (base facts + 50% damped assumptions) with immutable revision log
+      if (autoCalOn && state.pendingReview && item.selectedValuationId) {
+        const ctx = buildAutoCalCtx(item.symbol, staticsBySymbol[item.symbol], bundle);
+        const cal = autoCalibrateItem({
+          item,
+          ctx,
+          annualFinancials: bundle.annualFinancials,
+          secData: bundle.secData,
+          dividends: bundle.dividends,
+          financialsSource: bundle.financialsSource,
+          signalKey: state.signalKey,
+          latestLabel: state.latestLabel,
+          latestDate: state.latestDate,
+          includeAssumptions: true,
+          lang,
+          at: nowIso,
+        });
+        if (cal.updated) {
+          await env.DB.prepare(
+            "UPDATE items SET fair_low=?, fair_high=?, valuations=?, updated_at=? WHERE id=? AND user_id=?"
+          ).bind(cal.fairLow, cal.fairHigh, JSON.stringify(cal.nextValuations), nowIso, item.id, uid).run();
+
+          const acRecord = {
+            revisionId: cal.revision.id || "",
+            cardId: cal.cardId,
+            at: nowIso,
+            low: cal.revision.low,
+            high: cal.revision.high,
+            nextLow: cal.revision.nextLow,
+            nextHigh: cal.revision.nextHigh,
+            deltaMidPct: cal.deltaMidPct,
+            scenarioMode: cal.revision.scenarioMode,
+            reason: cal.revision.reason,
+            changes: cal.revision.changes,
+            dismissed: false,
+            revertedAt: null,
+          };
+          state.autoCalibration = acRecord;
+          state.acknowledgedKey = state.signalKey;
+          state.pendingReview = false;
+          state.valuedAt = nowIso.slice(0, 10);
+          autoUpdated.push({
+            itemId: item.id,
+            symbol: item.symbol,
+            ticker: item.ticker,
+            name: item.name,
+            cardId: cal.cardId,
+            fairLow: cal.fairLow,
+            fairHigh: cal.fairHigh,
+            valuations: cal.nextValuations,
+            revision: cal.revision,
+            deltaMidPct: cal.deltaMidPct,
+          });
+        }
+      }
+
       evaluated.push({ state, prevState });
       if (state.shouldNotify) toNotify.push(state);
     }
@@ -299,7 +407,6 @@ export function registerFundamentalTracking(app, {
         deliveryError = "webhook_unreadable";
       }
       if (webhookUrl) {
-        const lang = configRow.lang === "en" ? "en" : "zh";
         const payload = buildFundamentalAlertMessage(toNotify, { board, lang, triggeredAt: nowIso });
         const res = await deliverWebhook(webhookUrl, payload, fetchImpl, { timeoutMs, selfHost });
         if (res.ok) delivered = true;
@@ -318,6 +425,7 @@ export function registerFundamentalTracking(app, {
       ...(deliveryError ? { error: deliveryError } : {}),
       checked: evaluated.length,
       triggered: toNotify,
+      autoUpdated,
       delivered,
       checkedAt: nowIso,
       states: freshStates,
@@ -329,16 +437,22 @@ export function registerFundamentalTracking(app, {
     c.header("Cache-Control", "no-store");
     const uid = c.get("uid");
     try {
-      const states = await readUserTrackingStates(c.env.DB, uid);
+      const [states, autoCalibrate] = await Promise.all([
+        readUserTrackingStates(c.env.DB, uid),
+        readAutoCalibrateEnabled(c.env.DB, uid),
+      ]);
       const pending = states.filter((s) => s.pendingReview);
+      const recentAuto = states.filter((s) => s.autoCalibration && !s.autoCalibration.dismissed && !s.autoCalibration.revertedAt);
       const lastCheckedAt = states.reduce((latest, s) => (!latest || (s.lastCheckedAt && s.lastCheckedAt > latest) ? s.lastCheckedAt : latest), null);
       return c.json({
         states,
+        autoCalibrate,
         summary: {
           total: states.length,
           reviewNeeded: pending.filter((s) => s.status === "review_needed").length,
           watch: pending.filter((s) => s.status === "watch").length,
           pendingCount: pending.length,
+          autoUpdatedCount: recentAuto.length,
           lastCheckedAt,
         },
       });
@@ -346,7 +460,8 @@ export function registerFundamentalTracking(app, {
       if (isMissingTableError(e)) {
         return c.json({
           states: [],
-          summary: { total: 0, reviewNeeded: 0, watch: 0, pendingCount: 0, lastCheckedAt: null },
+          autoCalibrate: true,
+          summary: { total: 0, reviewNeeded: 0, watch: 0, pendingCount: 0, autoUpdatedCount: 0, lastCheckedAt: null },
           migrationPending: true,
         });
       }
@@ -382,14 +497,18 @@ export function registerFundamentalTracking(app, {
 
     const uniqueSymbols = [...new Map(items.filter((i) => i.symbol).map((i) => [i.symbol, i.name || i.ticker])).entries()];
     const bundleBySymbol = new Map();
-    await runWithConcurrency(uniqueSymbols, SYMBOL_CONCURRENCY, async ([symbol, name]) => {
-      const bundle = await fetchSymbolBundle(c.env, symbol, name, { nowMs, refresh, c });
-      bundleBySymbol.set(symbol, bundle);
-    });
+    const [staticsBySymbol] = await Promise.all([
+      loadStatics(c.env, uniqueSymbols.map(([s]) => s)).catch(() => ({})),
+      runWithConcurrency(uniqueSymbols, SYMBOL_CONCURRENCY, async ([symbol, name]) => {
+        const bundle = await fetchSymbolBundle(c.env, symbol, name, { nowMs, refresh, c });
+        bundleBySymbol.set(symbol, bundle);
+      }),
+    ]);
 
     const result = await evaluateAndPersistForUser(c.env, uid, {
       items,
       bundleBySymbol,
+      staticsBySymbol: staticsBySymbol || {},
       board: userRow ? { slug: userRow.board_slug, name: userRow.board_name } : null,
       configRow: cfgRow,
       notify,
@@ -404,7 +523,7 @@ export function registerFundamentalTracking(app, {
     return c.json(result, result.ok ? 200 : 502);
   });
 
-  // Acknowledge a tracked fundamental signal (called on "Mark reviewed" or after applying a calibration).
+  // Acknowledge a tracked fundamental signal or dismiss an auto-update notice on the board.
   app.post("/api/my/fundamentals/tracking/:itemId/ack", async (c) => {
     c.header("Cache-Control", "no-store");
     const uid = c.get("uid");
@@ -412,36 +531,92 @@ export function registerFundamentalTracking(app, {
     if (!Number.isInteger(itemId) || itemId <= 0) return c.json({ ok: false, error: "bad item id" }, 400);
     const body = await c.req.json().catch(() => ({}));
     const explicitKey = typeof body?.signalKey === "string" ? body.signalKey.slice(0, 120) : "";
+    const dismissAutoUpdate = body?.dismissAutoUpdate === true;
     try {
       const row = await c.env.DB.prepare(
-        "SELECT signal_key FROM fundamental_item_states WHERE user_id=? AND item_id=?"
+        "SELECT signal_key, summary_json FROM fundamental_item_states WHERE user_id=? AND item_id=?"
       ).bind(uid, itemId).first();
       if (!row) return c.json({ ok: true, acknowledged: false });
       const ackKey = explicitKey || row.signal_key || "";
-      await c.env.DB.prepare(
-        "UPDATE fundamental_item_states SET acknowledged_key=? WHERE user_id=? AND item_id=?"
-      ).bind(ackKey, uid, itemId).run();
-      return c.json({ ok: true, acknowledged: true, acknowledgedKey: ackKey });
+      if (dismissAutoUpdate) {
+        let summary = {};
+        try { summary = row.summary_json ? JSON.parse(row.summary_json) : {}; } catch { summary = {}; }
+        if (summary.autoCalibration && typeof summary.autoCalibration === "object") {
+          summary.autoCalibration = { ...summary.autoCalibration, dismissed: true };
+        }
+        await c.env.DB.prepare(
+          "UPDATE fundamental_item_states SET acknowledged_key=?, summary_json=? WHERE user_id=? AND item_id=?"
+        ).bind(ackKey, JSON.stringify(summary), uid, itemId).run();
+      } else {
+        await c.env.DB.prepare(
+          "UPDATE fundamental_item_states SET acknowledged_key=? WHERE user_id=? AND item_id=?"
+        ).bind(ackKey, uid, itemId).run();
+      }
+      return c.json({ ok: true, acknowledged: true, acknowledgedKey: ackKey, dismissed: dismissAutoUpdate });
     } catch (e) {
       if (isMissingTableError(e)) return c.json({ ok: true, acknowledged: false, migrationPending: true });
       throw e;
     }
   });
 
-  // Daily background runner: scans watchlist fundamentals & source-grounded news across active alert users,
-  // deduplicates symbol fetches across users, persists D1 states, and sends consolidated Webhook digests.
+  // 1-click lossless rollback of a calibration revision, appending an immutable "revert" entry to history.
+  app.post("/api/my/fundamentals/tracking/:itemId/revert", async (c) => {
+    c.header("Cache-Control", "no-store");
+    const uid = c.get("uid");
+    const itemId = Number(c.req.param("itemId"));
+    if (!Number.isInteger(itemId) || itemId <= 0) return c.json({ ok: false, error: "bad item id" }, 400);
+    const body = await c.req.json().catch(() => ({}));
+    const cardId = typeof body?.cardId === "string" ? body.cardId.slice(0, 80) : "";
+    const revisionId = typeof body?.revisionId === "string" ? body.revisionId.slice(0, 80) : "";
+    const lang = body?.lang === "en" ? "en" : "zh";
+
+    const row = await c.env.DB.prepare("SELECT * FROM items WHERE id=? AND user_id=?").bind(itemId, uid).first();
+    if (!row) return c.json({ ok: false, error: "not found" }, 404);
+    const item = rowToItem(row);
+    const nowIso = new Date(now()).toISOString();
+
+    const rev = revertValuationRevision({ item, cardId, revisionId, at: nowIso, lang });
+    if (!rev.ok) return c.json({ ok: false, error: rev.error }, 400);
+
+    await c.env.DB.prepare(
+      "UPDATE items SET fair_low=?, fair_high=?, valuations=?, updated_at=? WHERE id=? AND user_id=?"
+    ).bind(rev.fairLow, rev.fairHigh, JSON.stringify(rev.nextValuations), nowIso, itemId, uid).run();
+
+    // Update tracking state summary if this revision was the tracked auto-calibration
+    try {
+      const fRow = await c.env.DB.prepare(
+        "SELECT signal_key, summary_json FROM fundamental_item_states WHERE user_id=? AND item_id=?"
+      ).bind(uid, itemId).first();
+      if (fRow) {
+        let summary = {};
+        try { summary = fRow.summary_json ? JSON.parse(fRow.summary_json) : {}; } catch { summary = {}; }
+        if (summary.autoCalibration && (!rev.revertedId || !summary.autoCalibration.revisionId || summary.autoCalibration.revisionId === rev.revertedId)) {
+          summary.autoCalibration = { ...summary.autoCalibration, revertedAt: nowIso, dismissed: true };
+        }
+        await c.env.DB.prepare(
+          "UPDATE fundamental_item_states SET acknowledged_key=?, summary_json=? WHERE user_id=? AND item_id=?"
+        ).bind(fRow.signal_key || "", JSON.stringify(summary), uid, itemId).run();
+      }
+    } catch { /* best effort if tracking table unavailable */ }
+
+    const updatedItem = { ...item, fairLow: rev.fairLow, fairHigh: rev.fairHigh, valuations: rev.nextValuations };
+    return c.json({ ok: true, item: updatedItem, revertRevision: rev.revertRevision });
+  });
+
+  // Daily background runner: scans watchlist fundamentals & source-grounded news across active alert & auto-calibrate users,
+  // deduplicates symbol fetches across users, auto-calibrates eligible cards with revision logs, persists D1 states, and sends Webhook digests.
   async function runDaily(env, { nowMs = now(), concurrency = USER_CONCURRENCY } = {}) {
     // Fail fast before external SEC/financial/news fetches if the tracking migration has not been applied yet.
     try {
       await env.DB.prepare("SELECT 1 FROM fundamental_item_states LIMIT 1").first();
     } catch (e) {
       if (isMissingTableError(e)) {
-        return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, failedUsers: 0, triggeredItems: 0, skipped: true };
+        return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, autoUpdatedItems: 0, failedUsers: 0, triggeredItems: 0, skipped: true };
       }
       throw e;
     }
 
-    let configs;
+    let configs = [];
     try {
       const res = await env.DB.prepare(
         "SELECT * FROM alert_configs WHERE enabled=1 AND webhook_enc IS NOT NULL"
@@ -449,24 +624,42 @@ export function registerFundamentalTracking(app, {
       configs = res.results || [];
     } catch (e) {
       if (isMissingTableError(e)) {
-        return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, failedUsers: 0, triggeredItems: 0, skipped: true };
+        return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, autoUpdatedItems: 0, failedUsers: 0, triggeredItems: 0, skipped: true };
       }
       throw e;
     }
 
-    if (!configs.length) {
-      return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, failedUsers: 0, triggeredItems: 0 };
+    // Also include users who have selected valuation cards eligible for default-on auto-calibration (even without Webhook)
+    const configByUid = new Map(configs.map((c) => [c.user_id, c]));
+    let autoUserIds = [];
+    try {
+      const uRes = await env.DB.prepare(
+        "SELECT DISTINCT user_id FROM items WHERE selected_valuation_id IS NOT NULL AND selected_valuation_id != ''"
+      ).all();
+      autoUserIds = (uRes.results || []).map((r) => r.user_id);
+    } catch { /* ignore */ }
+
+    const candidateUids = [...new Set([...configByUid.keys(), ...autoUserIds])];
+    if (!candidateUids.length) {
+      return { checkedUsers: 0, checkedSymbols: 0, sentUsers: 0, autoUpdatedItems: 0, failedUsers: 0, triggeredItems: 0 };
     }
 
     const userWork = [];
     const symbolMap = new Map();
     let failedUsers = 0;
 
-    for (const cfgRow of configs) {
-      const uid = cfgRow.user_id;
+    for (const uid of candidateUids) {
+      const cfgRow = configByUid.get(uid) || null;
       try {
-        const enabledForUser = await readFundamentalAlertsEnabled(env.DB, uid);
-        if (!enabledForUser) continue;
+        const [alertsOn, autoOn] = await Promise.all([
+          readFundamentalAlertsEnabled(env.DB, uid),
+          readAutoCalibrateEnabled(env.DB, uid),
+        ]);
+        const wantsAlerts = Boolean(cfgRow) && alertsOn;
+        const hasSelectedCard = autoUserIds.includes(uid);
+        const wantsAuto = hasSelectedCard && autoOn;
+        if (!wantsAlerts && !wantsAuto) continue;
+
         const [userRow, itemRes] = await Promise.all([
           env.DB.prepare("SELECT board_slug, board_name FROM users WHERE id=?").bind(uid).first(),
           env.DB.prepare("SELECT * FROM items WHERE user_id=? ORDER BY sort_order ASC, id ASC").bind(uid).all(),
@@ -488,22 +681,26 @@ export function registerFundamentalTracking(app, {
     }
 
     const bundleBySymbol = new Map();
-    await runWithConcurrency([...symbolMap.entries()], SYMBOL_CONCURRENCY, async ([symbol, name]) => {
-      try {
-        const bundle = await fetchSymbolBundle(env, symbol, name, { nowMs, refresh: false });
-        bundleBySymbol.set(symbol, bundle);
-      } catch (e) {
-        console.error("scheduled fundamental symbol fetch failed:", symbol, e && e.message);
-      }
-    });
+    const [staticsBySymbol] = await Promise.all([
+      loadStatics(env, [...symbolMap.keys()]).catch(() => ({})),
+      runWithConcurrency([...symbolMap.entries()], SYMBOL_CONCURRENCY, async ([symbol, name]) => {
+        try {
+          const bundle = await fetchSymbolBundle(env, symbol, name, { nowMs, refresh: false });
+          bundleBySymbol.set(symbol, bundle);
+        } catch (e) {
+          console.error("scheduled fundamental symbol fetch failed:", symbol, e && e.message);
+        }
+      }),
+    ]);
 
-    let checkedUsers = 0, sentUsers = 0, triggeredItems = 0;
+    let checkedUsers = 0, sentUsers = 0, triggeredItems = 0, autoUpdatedItems = 0;
     await runWithConcurrency(userWork, concurrency, async (u) => {
       checkedUsers++;
       try {
         const res = await evaluateAndPersistForUser(env, u.uid, {
           items: u.items,
           bundleBySymbol,
+          staticsBySymbol: staticsBySymbol || {},
           board: u.board,
           configRow: u.configRow,
           notify: true,
@@ -511,6 +708,7 @@ export function registerFundamentalTracking(app, {
           timeoutMs: SCHEDULED_WEBHOOK_TIMEOUT_MS,
         });
         triggeredItems += res.triggered.length;
+        autoUpdatedItems += (res.autoUpdated || []).length;
         if (res.delivered) sentUsers++;
         if (!res.ok) failedUsers++;
       } catch (e) {
@@ -523,6 +721,7 @@ export function registerFundamentalTracking(app, {
       checkedUsers,
       checkedSymbols: bundleBySymbol.size,
       sentUsers,
+      autoUpdatedItems,
       failedUsers,
       triggeredItems,
     };

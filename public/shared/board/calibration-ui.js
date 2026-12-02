@@ -62,8 +62,9 @@ function safeExtLink(url, text, cls = "cal-link") {
 
 /**
  * Render collapsible revision history timeline inside a saved valuation card.
+ * Supports 1-click lossless rollback for revisions with a saved pre-update input snapshot.
  */
-export function renderRevisionHistory(card, { lang = LANG } = {}) {
+export function renderRevisionHistory(card, { lang = LANG, item = null, onReverted = null } = {}) {
   const history = cleanHistory(card?.history);
   if (!history.length) return null;
   const zh = lang !== "en";
@@ -80,14 +81,46 @@ export function renderRevisionHistory(card, { lang = LANG } = {}) {
     const row = el("div", "vcard-hist-item");
     const top = el("div", "vcard-hist-top");
     const dateStr = (rev.at || "").slice(0, 10);
-    const srcCls = rev.source === "calibration" ? "cal" : "man";
-    const srcTxt = rev.source === "calibration"
-      ? (zh ? "动态校准" : "Calibrated")
-      : (zh ? "手动编辑" : "Edited");
+    const tagMap = {
+      auto_calibration: { cls: "auto", txt: zh ? "自动校准" : "Auto-calibrated" },
+      calibration: { cls: "cal", txt: zh ? "动态校准" : "Calibrated" },
+      revert: { cls: "rev", txt: zh ? "回滚恢复" : "Reverted" },
+      manual: { cls: "man", txt: zh ? "手动编辑" : "Edited" },
+    };
+    const tag = tagMap[rev.source] || tagMap.manual;
     top.append(
       el("span", "vcard-hist-date", dateStr),
-      el("span", `vcard-hist-tag ${srcCls}`, srcTxt),
+      el("span", `vcard-hist-tag ${tag.cls}`, tag.txt),
     );
+    if (rev.revertedAt) {
+      top.appendChild(el("span", "vcard-hist-reverted", zh ? "已回滚" : "Reverted"));
+    } else if (rev.prevInputs && item?.id && typeof onReverted === "function") {
+      const revBtn = el("button", "vcard-hist-revert-btn");
+      revBtn.type = "button";
+      revBtn.append(ri("arrow-go-back-line"), document.createTextNode(t("ft_revert_btn")));
+      revBtn.addEventListener("click", async () => {
+        revBtn.disabled = true;
+        revBtn.textContent = t("ft_reverting");
+        try {
+          const r = await fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/revert`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cardId: card.id, revisionId: rev.id || "", lang: zh ? "zh" : "en" }),
+          });
+          const j = await r.json().catch(() => ({}));
+          if (!r.ok || !j.ok || !j.item) throw new Error(j.error || `HTTP ${r.status}`);
+          showToast(t("ft_reverted_toast"), "ok");
+          onReverted(j.item, j.revertRevision);
+        } catch {
+          showToast(t("st_failed"), "err");
+          if (revBtn.isConnected) {
+            revBtn.disabled = false;
+            revBtn.replaceChildren(ri("arrow-go-back-line"), document.createTextNode(t("ft_revert_btn")));
+          }
+        }
+      });
+      top.appendChild(revBtn);
+    }
     const single = rev.scenarioMode === "single";
     const oldMid = (rev.low + rev.high) / 2;
     const newMid = (rev.nextLow + rev.nextHigh) / 2;

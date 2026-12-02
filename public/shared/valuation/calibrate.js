@@ -4,13 +4,52 @@ import { MODELS, modeFields, runModel, runScenario } from "./index.js";
 
 export const MAX_HISTORY_ENTRIES = 20;
 const MAX_CHANGES_PER_REVISION = 12;
+const MAX_SNAPSHOT_KEYS = 32;
 const MONEY_METAS = new Set(["revenue", "netIncome", "netDebt", "ebitda", "fcf"]);
-const REVISION_SOURCES = new Set(["calibration", "manual"]);
+const REVISION_SOURCES = new Set(["calibration", "auto_calibration", "manual", "revert"]);
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 const isFin = (n) => typeof n === "number" && Number.isFinite(n);
 const clip = (s, max = 200) => (typeof s === "string" ? s.replace(/[\x00-\x1f]/g, " ").trim().slice(0, max) : "");
 const round2 = (n) => Math.round(n * 100) / 100;
 const round1 = (n) => Math.round(n * 10) / 10;
+
+function makeRevisionId(at) {
+  const rand = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID().slice(0, 8)
+    : Math.random().toString(36).slice(2, 10);
+  const stamp = String(at || "").replace(/[^0-9]/g, "").slice(0, 14) || String(Date.now());
+  return `rev-${stamp}-${rand}`;
+}
+
+function cleanInputsSnapshot(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (count >= MAX_SNAPSHOT_KEYS) break;
+    if (!k || k.length > 60 || UNSAFE_KEYS.has(k)) continue;
+    if (isFin(v)) {
+      out[k] = v;
+      count++;
+    } else if (typeof v === "string") {
+      out[k] = clip(v, 80);
+      count++;
+    } else if (typeof v === "boolean") {
+      out[k] = v;
+      count++;
+    } else if (v && typeof v === "object" && !Array.isArray(v)) {
+      const sub = {};
+      if (isFin(v.c)) sub.c = v.c;
+      if (isFin(v.o)) sub.o = v.o;
+      if (Object.keys(sub).length) {
+        out[k] = sub;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? out : null;
+}
 
 function formatCompactNum(v, { money = false, unit = "" } = {}) {
   if (!isFin(v)) return "—";
@@ -55,7 +94,14 @@ export function cleanHistory(raw) {
         after: clip(String(ch.after ?? ""), 80),
         ...(typeof ch.source === "string" && ch.source ? { source: clip(ch.source, 100) } : {}),
       }));
+    const prevInputs = cleanInputsSnapshot(item.prevInputs);
+    const revId = clip(item.id || "", 48);
+    const revertedAt = clip(item.revertedAt || "", 40);
+    const revertedFromId = clip(item.revertedFromId || "", 48);
+    const signalKey = clip(item.signalKey || "", 120);
+    const prevScenarioMode = item.prevScenarioMode === "single" || item.prevScenarioMode === "range" ? item.prevScenarioMode : "";
     out.push({
+      ...(revId ? { id: revId } : {}),
       at,
       low: round2(low),
       high: round2(high),
@@ -65,6 +111,11 @@ export function cleanHistory(raw) {
       source: REVISION_SOURCES.has(item.source) ? item.source : "manual",
       reason: clip(item.reason || "", 200),
       changes,
+      ...(prevInputs ? { prevInputs } : {}),
+      ...(prevScenarioMode ? { prevScenarioMode } : {}),
+      ...(signalKey ? { signalKey } : {}),
+      ...(revertedAt ? { revertedAt } : {}),
+      ...(revertedFromId ? { revertedFromId } : {}),
     });
     if (out.length >= MAX_HISTORY_ENTRIES) break;
   }
@@ -113,16 +164,22 @@ export function buildRevisionEntry({ prevCard, nextValue, at = new Date().toISOS
     : diffCardInputs(nextValue.method || prevCard.method, prevCard.inputs, nextValue.inputs, { scenarioMode, lang });
   const rangeChanged = Math.abs(oldLow - nextLow) > 0.005 || Math.abs(oldHigh - nextHigh) > 0.005;
   if (!rangeChanged && !changes.length && prevCard.method === nextValue.method) return null;
+  const source = REVISION_SOURCES.has(meta?.source) ? meta.source : "manual";
+  const saveSnapshot = source === "calibration" || source === "auto_calibration";
   return cleanHistory([{
+    id: meta?.id || makeRevisionId(at),
     at,
     low: oldLow,
     high: oldHigh,
     nextLow,
     nextHigh,
     scenarioMode,
-    source: meta?.source === "calibration" ? "calibration" : "manual",
+    source,
     reason: meta?.reason || "",
     changes,
+    ...(saveSnapshot && prevCard.inputs ? { prevInputs: prevCard.inputs } : {}),
+    ...(saveSnapshot ? { prevScenarioMode: prevCard.scenarioMode === "single" ? "single" : "range" } : {}),
+    ...(meta?.signalKey ? { signalKey: meta.signalKey } : {}),
   }])[0] || null;
 }
 
@@ -407,10 +464,21 @@ export function proposeValuationCalibration({
         }
       } else if (field.meta === "niGrowth" || field.meta === "epsGrowth") {
         const g = cagr3y(niSeries);
-        if (g) realized = { value: g.value, period: `${g.period} 3Y CAGR`, source: finSource, filingUrl: "" };
+        const secKey = field.meta === "epsGrowth" ? "eps" : "netIncome";
+        const secM = secAnnualMetric(secData, secKey, expectedCur) || secAnnualMetric(secData, "netIncome", expectedCur);
+        if (secM && isFin(secM.yoyPct) && (!g || (secM.year && secM.year >= g.year))) {
+          realized = { value: round1(secM.yoyPct), period: `${secM.period} YoY`, source: secM.source, filingUrl: secM.filingUrl };
+        } else if (g) {
+          realized = { value: g.value, period: `${g.period} 3Y CAGR`, source: finSource, filingUrl: "" };
+        }
       } else if (field.meta === "fcfGrowth") {
         const g = cagr3y(fcfSeries);
-        if (g) realized = { value: g.value, period: `${g.period} 3Y CAGR`, source: finSource, filingUrl: "" };
+        const secFcf = secAnnualMetric(secData, "fcf", expectedCur);
+        if (secFcf && isFin(secFcf.yoyPct) && (!g || (secFcf.year && secFcf.year >= g.year))) {
+          realized = { value: round1(secFcf.yoyPct), period: `${secFcf.period} YoY`, source: secFcf.source, filingUrl: secFcf.filingUrl };
+        } else if (g) {
+          realized = { value: g.value, period: `${g.period} 3Y CAGR`, source: finSource, filingUrl: "" };
+        }
       } else if (field.meta === "divGrowth") {
         const g = cagr3y(divSeries);
         if (g) realized = { value: g.value, period: `${g.period} 3Y CAGR`, source: T("股息历史", "Dividend feed"), filingUrl: "" };
@@ -558,5 +626,212 @@ export function simulateCalibration({
     nextInputs,
     changes: appliedChanges,
     lang,
+  };
+}
+
+/**
+ * Automatically calibrate an item's selected valuation card when fresh fundamentals arrive.
+ * Applies baseline financial actuals + 50% damped forward assumptions (unless includeAssumptions=false),
+ * writes an immutable revision record with pre-update input snapshot for 1-click rollback,
+ * and deduplicates per signalKey so a rolled-back or already-applied report never re-applies.
+ */
+export function autoCalibrateItem({
+  item,
+  ctx = {},
+  annualFinancials = null,
+  secData = null,
+  dividends = null,
+  financialsSource = "",
+  signalKey = "",
+  latestLabel = "",
+  latestDate = "",
+  includeAssumptions = true,
+  lang = "zh",
+  at = new Date().toISOString(),
+} = {}) {
+  const cards = Array.isArray(item?.valuations) ? item.valuations : [];
+  const card = item?.selectedValuationId
+    ? cards.find((c) => c && c.id === item.selectedValuationId)
+    : null;
+  if (!card) return { updated: false, reason: "no_selected_card" };
+
+  const prevHistory = cleanHistory(card.history);
+  if (signalKey && prevHistory.some((h) => h.signalKey === signalKey)) {
+    return { updated: false, reason: "already_calibrated_for_signal" };
+  }
+
+  const prop = proposeValuationCalibration({
+    card,
+    ctx,
+    annualFinancials,
+    secData,
+    dividends,
+    financialsSource,
+    lang,
+  });
+  if (!prop.supported || !prop.proposals.length) {
+    return { updated: false, reason: prop.reason || "no_proposals" };
+  }
+
+  const chosen = includeAssumptions
+    ? prop.proposals
+    : prop.proposals.filter((p) => p.kind === "baseline");
+  if (!chosen.length) {
+    return { updated: false, reason: "no_selected_proposals" };
+  }
+
+  const selectedKeys = new Set(chosen.map((p) => p.k));
+  const sim = simulateCalibration({ card, ctx, proposals: prop.proposals, selectedKeys, lang });
+  if (!sim.valid || !sim.changes.length) {
+    return { updated: false, reason: sim.error || "invalid_simulation" };
+  }
+
+  const rangeChanged = Math.abs(sim.before.low - sim.after.low) > 0.005 || Math.abs(sim.before.high - sim.after.high) > 0.005;
+  if (!rangeChanged && !sim.changes.length) {
+    return { updated: false, reason: "unchanged" };
+  }
+
+  const zh = lang !== "en";
+  const hasAssump = chosen.some((p) => p.kind === "assumption");
+  const srcPrefix = [latestLabel, latestDate].filter(Boolean).join(" ").trim()
+    || chosen[0]?.period
+    || (zh ? "最新财报" : "Latest report");
+  const scopeDesc = hasAssump
+    ? (zh ? "基期事实 + 50% 阻尼假设" : "base facts + 50% damped assumptions")
+    : (zh ? "基期事实" : "base facts");
+  const reason = zh
+    ? `${srcPrefix} 自动基本面校准（${scopeDesc}）`
+    : `${srcPrefix} auto fundamental calibration (${scopeDesc})`;
+
+  const revId = makeRevisionId(at);
+  const revision = buildRevisionEntry({
+    prevCard: card,
+    nextValue: {
+      method: card.method,
+      inputs: sim.nextInputs,
+      low: sim.after.low,
+      high: sim.after.high,
+      scenarioMode: card.scenarioMode,
+      calibrationMeta: {
+        id: revId,
+        source: "auto_calibration",
+        reason,
+        changes: sim.changes,
+        signalKey,
+      },
+    },
+    at,
+    lang,
+  });
+  if (!revision) return { updated: false, reason: "unchanged" };
+
+  const history = [revision, ...prevHistory].slice(0, MAX_HISTORY_ENTRIES);
+  const nextCard = {
+    ...card,
+    inputs: sim.nextInputs,
+    low: sim.after.low,
+    high: sim.after.high,
+    updatedAt: at,
+    history,
+  };
+  delete nextCard.review;
+  delete nextCard.reviewedAt;
+
+  const nextValuations = cards.map((c) => (c.id === card.id ? nextCard : c));
+  return {
+    updated: true,
+    cardId: card.id,
+    fairLow: sim.after.low,
+    fairHigh: sim.after.high,
+    deltaMidPct: sim.deltaMidPct,
+    revision,
+    nextValuations,
+  };
+}
+
+/**
+ * Losslessly revert a valuation card to the snapshot captured before a calibration revision,
+ * and append an immutable "revert" entry to the card's revision history.
+ */
+export function revertValuationRevision({
+  item,
+  cardId = "",
+  revisionId = "",
+  at = new Date().toISOString(),
+  lang = "zh",
+} = {}) {
+  const cards = Array.isArray(item?.valuations) ? item.valuations : [];
+  const targetCardId = cardId || item?.selectedValuationId || "";
+  const card = cards.find((c) => c && c.id === targetCardId);
+  if (!card) return { ok: false, error: "card_not_found" };
+
+  const history = cleanHistory(card.history);
+  const targetIdx = revisionId
+    ? history.findIndex((h) => h.id === revisionId)
+    : history.findIndex((h) => h.prevInputs && !h.revertedAt);
+  if (targetIdx < 0) return { ok: false, error: "revision_not_found" };
+
+  const targetRev = history[targetIdx];
+  if (targetRev.revertedAt) return { ok: false, error: "already_reverted" };
+  if (!targetRev.prevInputs) return { ok: false, error: "snapshot_unavailable" };
+
+  const zh = lang !== "en";
+  const restoredInputs = structuredClone(targetRev.prevInputs);
+  const restoredMode = targetRev.prevScenarioMode || (card.scenarioMode === "single" ? "single" : "range");
+  const curLow = round2(Number(card.low));
+  const curHigh = round2(Number(card.high));
+  const restoredLow = round2(targetRev.low);
+  const restoredHigh = round2(targetRev.high);
+  if (!isFin(restoredLow) || !isFin(restoredHigh)) return { ok: false, error: "invalid_snapshot" };
+
+  const reversedChanges = (targetRev.changes || []).map((ch) => ({
+    k: ch.k,
+    label: ch.label,
+    before: ch.after,
+    after: ch.before,
+    ...(ch.source ? { source: ch.source } : {}),
+  }));
+
+  const revertRevision = cleanHistory([{
+    id: makeRevisionId(at),
+    at,
+    low: isFin(curLow) ? curLow : targetRev.nextLow,
+    high: isFin(curHigh) ? curHigh : targetRev.nextHigh,
+    nextLow: restoredLow,
+    nextHigh: restoredHigh,
+    scenarioMode: restoredMode,
+    source: "revert",
+    reason: zh
+      ? `回滚恢复至校准前估值${targetRev.reason ? `（原记录：${targetRev.reason.slice(0, 60)}）` : ""}`
+      : `Reverted to pre-calibration valuation${targetRev.reason ? ` (from: ${targetRev.reason.slice(0, 60)})` : ""}`,
+    changes: reversedChanges,
+    ...(targetRev.id ? { revertedFromId: targetRev.id } : {}),
+  }])[0];
+
+  const markedHistory = history.map((h, i) => (i === targetIdx ? { ...h, revertedAt: at } : h));
+  const nextHistory = [revertRevision, ...markedHistory].slice(0, MAX_HISTORY_ENTRIES);
+
+  const nextCard = {
+    ...card,
+    inputs: restoredInputs,
+    low: restoredLow,
+    high: restoredHigh,
+    scenarioMode: restoredMode,
+    updatedAt: at,
+    history: nextHistory,
+  };
+  delete nextCard.review;
+  delete nextCard.reviewedAt;
+
+  const nextValuations = cards.map((c) => (c.id === card.id ? nextCard : c));
+  const isSelected = item?.selectedValuationId === card.id;
+  return {
+    ok: true,
+    cardId: card.id,
+    fairLow: isSelected ? restoredLow : item.fairLow,
+    fairHigh: isSelected ? restoredHigh : item.fairHigh,
+    nextValuations,
+    revertRevision,
+    revertedId: targetRev.id || "",
   };
 }

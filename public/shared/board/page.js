@@ -473,17 +473,49 @@ function applyBoard(me, data, prices) {
   return true;
 }
 
-// ---------- 动态基本面跟踪：看板待办条 + 单卡片角标 ----------
+// ---------- 动态基本面跟踪：看板自动更新动态 + 待办条 + 单卡片角标 ----------
 const fundamentalStates = new Map();
 let ftStripEl = null;
 let ftStripExpanded = false;
+
+function hasActiveAutoCal(st) {
+  return Boolean(st?.autoCalibration && !st.autoCalibration.dismissed && !st.autoCalibration.revertedAt);
+}
+
+function fmtAutoRange(ac) {
+  const single = ac.scenarioMode === "single";
+  const f = (lo, hi) => (single ? fmtPx(lo) : `${fmtPx(Math.min(lo, hi))} – ${fmtPx(Math.max(lo, hi))}`);
+  return { before: f(ac.low, ac.high), after: f(ac.nextLow, ac.nextHigh) };
+}
+
+function applyAutoUpdatedItems(list) {
+  if (!Array.isArray(list) || !list.length) return;
+  for (const upd of list) {
+    const item = items.find((i) => i.id === upd.itemId);
+    if (!item) continue;
+    item.cfg.fairLow = upd.fairLow;
+    item.cfg.fairHigh = upd.fairHigh;
+    if (Array.isArray(upd.valuations)) item.cfg.valuations = upd.valuations;
+    renderVerdict(item);
+    item.gauge?.set(item.cfg, false);
+  }
+  renderOverview();
+}
 
 function syncFundamentalBadges() {
   for (const item of items) {
     const b = item.fundBadgeEl;
     if (!b) continue;
     const st = item.id ? fundamentalStates.get(item.id) : null;
-    if (st && st.pendingReview) {
+    if (hasActiveAutoCal(st)) {
+      b.hidden = false;
+      b.className = "ci-fund-badge auto_updated";
+      b.replaceChildren(
+        ri("checkbox-circle-line"),
+        document.createTextNode(t("ft_badge_auto")),
+      );
+      b.title = st.autoCalibration.reason || [st.latestLabel, st.latestDate].filter(Boolean).join(" · ");
+    } else if (st && st.pendingReview) {
       b.hidden = false;
       b.className = `ci-fund-badge ${st.status}`;
       b.replaceChildren(
@@ -506,9 +538,9 @@ function renderFundamentalStrip() {
     if (ftStripEl) { ftStripEl.remove(); ftStripEl = null; }
     return;
   }
-  const pending = realItems
-    .map((item) => ({ item, state: fundamentalStates.get(item.id) || null }))
-    .filter(({ state }) => state && state.pendingReview);
+  const withStates = realItems.map((item) => ({ item, state: fundamentalStates.get(item.id) || null }));
+  const autoItems = withStates.filter(({ state }) => hasActiveAutoCal(state));
+  const pending = withStates.filter(({ state }) => state && state.pendingReview);
 
   if (!ftStripEl) {
     ftStripEl = el("section", "ft-strip");
@@ -527,8 +559,19 @@ function renderFundamentalStrip() {
         const r = await fetch("/api/my/fundamentals/tracking/check", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
         const j = await r.json().catch(() => ({}));
         if (r.ok && Array.isArray(j.states)) {
+          const autoCount = Array.isArray(j.autoUpdated) ? j.autoUpdated.length : 0;
+          if (autoCount > 0) {
+            applyAutoUpdatedItems(j.autoUpdated);
+            ftStripExpanded = true;
+          }
           applyFundamentalStates(j.states);
-          showToast(t("al_fund_check_done", j.checked || 0, j.states.filter((s) => s.pendingReview).length), "ok");
+          const pendingCount = j.states.filter((s) => s.pendingReview).length;
+          showToast(
+            autoCount > 0
+              ? t("al_fund_check_auto", j.checked || 0, autoCount, pendingCount)
+              : t("al_fund_check_done", j.checked || 0, pendingCount),
+            "ok",
+          );
         } else {
           showToast(j.error === "rate_limit" ? t("al_err_rate_limit") : t("st_failed"), "err");
         }
@@ -544,24 +587,30 @@ function renderFundamentalStrip() {
     return scanBtn;
   };
 
-  if (!pending.length) {
+  if (!pending.length && !autoItems.length) {
     ftStripEl.className = "ft-toolbar";
     const lastAt = [...fundamentalStates.values()].reduce((acc, s) => (!acc || (s.lastCheckedAt && s.lastCheckedAt > acc) ? s.lastCheckedAt : acc), "");
     const statusTxt = lastAt
       ? (LANG === "zh" ? `基本面跟踪：已同步 · 最近巡检 ${lastAt.slice(0, 10)}` : `Fundamental tracker: up to date · last scan ${lastAt.slice(0, 10)}`)
-      : (LANG === "zh" ? "基本面跟踪：通过财报与可溯源新闻自动核对估值假设" : "Fundamental tracker: check filings & attributed news against your valuations");
+      : (LANG === "zh" ? "基本面跟踪：通过财报与可溯源新闻自动更新估值并保留修订记录" : "Fundamental tracker: auto-update valuations from filings & news with revision logs");
     ftStripEl.append(el("span", "ft-toolbar-txt", statusTxt), makeScanBtn("btn sm ghost"));
     return;
   }
 
   const hasReview = pending.some(({ state }) => state.status === "review_needed");
-  ftStripEl.className = "ft-strip" + (hasReview ? " has-review" : "");
+  ftStripEl.className = "ft-strip" + (hasReview ? " has-review" : autoItems.length ? " has-auto" : "");
 
   const head = el("div", "ft-strip-head");
   const left = el("div", "ft-strip-l");
-  const ico = el("span", "ft-strip-ico"); ico.appendChild(ri("radar-line"));
+  const ico = el("span", "ft-strip-ico" + (!pending.length && autoItems.length ? " auto" : ""));
+  ico.appendChild(ri(!pending.length && autoItems.length ? "checkbox-circle-line" : "radar-line"));
   const txt = el("div");
-  txt.append(el("div", "ft-strip-title", t("ft_strip_title", pending.length)), el("div", "ft-strip-sub", t("ft_strip_sub")));
+  const titleText = autoItems.length && pending.length
+    ? t("ft_strip_title_both", autoItems.length, pending.length)
+    : autoItems.length
+      ? t("ft_strip_title_auto", autoItems.length)
+      : t("ft_strip_title", pending.length);
+  txt.append(el("div", "ft-strip-title", titleText), el("div", "ft-strip-sub", t("ft_strip_sub")));
   left.append(ico, txt);
 
   const acts = el("div", "ft-strip-acts");
@@ -575,6 +624,95 @@ function renderFundamentalStrip() {
 
   const list = el("div", "ft-strip-list");
   list.hidden = !ftStripExpanded;
+
+  // 1. Recent automatic valuation updates (with Before -> After diff & 1-click rollback)
+  for (const { item, state } of autoItems) {
+    const ac = state.autoCalibration;
+    const row = el("div", "ft-row ft-row-auto");
+    const main = el("div", "ft-row-main");
+    const top = el("div", "ft-row-top");
+    const badge = el("span", "ci-fund-badge auto_updated", t("ft_badge_auto"));
+    top.append(el("b", "", displayName(item) || item.cfg.ticker), el("span", "", (item.cfg.ticker || "").toUpperCase()), badge);
+    if (ac.at) top.appendChild(el("span", "ft-row-meta", ac.at.slice(0, 10)));
+
+    const rng = fmtAutoRange(ac);
+    const rangeRow = el("div", "ft-auto-range");
+    rangeRow.append(
+      el("span", "old", rng.before),
+      el("span", "arr", "→"),
+      el("span", "new", rng.after),
+    );
+    if (typeof ac.deltaMidPct === "number" && Number.isFinite(ac.deltaMidPct) && Math.abs(ac.deltaMidPct) >= 0.1) {
+      rangeRow.appendChild(el("span", `vcard-hist-delta ${ac.deltaMidPct > 0 ? "up" : "down"}`, `${ac.deltaMidPct > 0 ? "+" : ""}${ac.deltaMidPct.toFixed(1)}%`));
+    }
+    main.append(top, rangeRow);
+    const chTxt = Array.isArray(ac.changes) && ac.changes.length
+      ? ac.changes.slice(0, 3).map((ch) => `${ch.label}: ${ch.before} → ${ch.after}`).join(" · ")
+      : (ac.reason || "");
+    if (chTxt) main.appendChild(el("div", "ft-row-meta", chTxt));
+
+    const btns = el("div", "ft-row-btns");
+    const logBtn = el("button", "btn sm");
+    logBtn.type = "button";
+    logBtn.append(ri("history-line"), document.createTextNode(t("ft_history_btn")));
+    logBtn.addEventListener("click", () => {
+      const code = (item.cfg.ticker || "").toUpperCase();
+      if (!code) return;
+      history.pushState({}, "", "/b/" + encodeURIComponent(boardSlug) + "/" + encodeURIComponent(code));
+      showDetail(item, "val");
+      viewDetail.querySelectorAll(".vcard-history").forEach((d) => { d.open = true; });
+    });
+
+    const revBtn = el("button", "btn sm");
+    revBtn.type = "button";
+    revBtn.append(ri("arrow-go-back-line"), document.createTextNode(t("ft_revert_btn")));
+    revBtn.addEventListener("click", async () => {
+      revBtn.disabled = true;
+      revBtn.textContent = t("ft_reverting");
+      try {
+        const r = await fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/revert`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ cardId: ac.cardId || "", revisionId: ac.revisionId || "", lang: LANG === "en" ? "en" : "zh" }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok || !j.ok || !j.item) throw new Error(j.error || `HTTP ${r.status}`);
+        item.cfg.fairLow = j.item.fairLow;
+        item.cfg.fairHigh = j.item.fairHigh;
+        item.cfg.valuations = j.item.valuations;
+        renderVerdict(item);
+        item.gauge?.set(item.cfg, false);
+        renderOverview();
+        fundamentalStates.set(item.id, { ...state, autoCalibration: { ...ac, revertedAt: new Date().toISOString(), dismissed: true } });
+        syncFundamentalBadges();
+        showToast(t("ft_reverted_toast"), "ok");
+      } catch {
+        showToast(t("st_failed"), "err");
+        if (revBtn.isConnected) {
+          revBtn.disabled = false;
+          revBtn.replaceChildren(ri("arrow-go-back-line"), document.createTextNode(t("ft_revert_btn")));
+        }
+      }
+    });
+
+    const disBtn = el("button", "btn sm ghost", t("ft_dismiss_btn"));
+    disBtn.type = "button";
+    disBtn.addEventListener("click", async () => {
+      await fetch(`/api/my/fundamentals/tracking/${encodeURIComponent(item.id)}/ack`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ signalKey: state.signalKey, dismissAutoUpdate: true }),
+      }).catch(() => {});
+      fundamentalStates.set(item.id, { ...state, autoCalibration: { ...ac, dismissed: true } });
+      syncFundamentalBadges();
+    });
+
+    btns.append(logBtn, revBtn, disBtn);
+    row.append(main, btns);
+    list.appendChild(row);
+  }
+
+  // 2. Pending items needing manual review (when auto-update is off, no selected card, or qualitative news only)
   for (const { item, state } of pending) {
     const row = el("div", "ft-row");
     const main = el("div", "ft-row-main");
@@ -658,11 +796,18 @@ async function loadFundamentalTracking() {
     const r = await fetch("/api/my/fundamentals/tracking", { cache: "no-store" });
     if (!r.ok) return;
     const j = await r.json().catch(() => null);
-    if (j && Array.isArray(j.states)) applyFundamentalStates(j.states);
+    if (j && Array.isArray(j.states)) {
+      if (j.states.some((s) => hasActiveAutoCal(s))) ftStripExpanded = true;
+      applyFundamentalStates(j.states);
+    }
   } catch { /* best effort */ }
 }
 
 window.addEventListener("vp:fundamentals-updated", (e) => {
+  if (Array.isArray(e?.detail?.autoUpdated) && e.detail.autoUpdated.length) {
+    applyAutoUpdatedItems(e.detail.autoUpdated);
+    ftStripExpanded = true;
+  }
   if (Array.isArray(e?.detail?.states)) applyFundamentalStates(e.detail.states);
 });
 
@@ -2040,7 +2185,18 @@ function renderValuationPanel(item, panel, idBlock) {
     details.append(detailLabel, sum, story, note);
     wrap.append(head, range, verd);
     if (sum.textContent || story.childElementCount || card.note) wrap.appendChild(details);
-    const histEl = renderRevisionHistory(card, { lang: LANG });
+    const histEl = renderRevisionHistory(card, {
+      lang: LANG,
+      item: owner ? item : null,
+      onReverted: owner ? (revertedItem) => {
+        item.cfg.fairLow = revertedItem.fairLow;
+        item.cfg.fairHigh = revertedItem.fairHigh;
+        item.cfg.valuations = revertedItem.valuations;
+        syncFairUI(item, idBlock, false);
+        loadFundamentalTracking();
+        showList();
+      } : null,
+    });
     if (histEl) wrap.appendChild(histEl);
     if (lc) wrap.appendChild(chk);
     if (card.review) wrap.appendChild(reviewEl(card, model));

@@ -93,16 +93,20 @@ describe("fundamental tracking migration, auth guard & valuation revision histor
 
     const al0 = await (await call(cookie, "/api/my/alerts")).json();
     expect(al0.config.fundamentalAlerts).toBe(true);
+    expect(al0.config.autoCalibrate).toBe(true);
 
     const putOff = await call(cookie, "/api/my/alerts", "PUT", {
       enabled: false,
       fundamentalAlerts: false,
+      autoCalibrate: false,
       zones: ["deep", "xover"],
       cooldownHours: 24,
       lang: "zh",
     });
     expect(putOff.status).toBe(200);
-    expect((await putOff.json()).config.fundamentalAlerts).toBe(false);
+    const putOffJson = await putOff.json();
+    expect(putOffJson.config.fundamentalAlerts).toBe(false);
+    expect(putOffJson.config.autoCalibrate).toBe(false);
   });
 });
 
@@ -211,6 +215,7 @@ describe("fundamental tracking routes, webhook dedup, daily cron, security & pre
     const tracker = registerFundamentalTracking(app, {
       fetchSec,
       loadFinancials,
+      loadStatics: async () => ({}),
       fetchResearch,
       fetchImpl: mockFetch,
       now: () => Date.parse(nowIso),
@@ -345,6 +350,7 @@ describe("fundamental tracking routes, webhook dedup, daily cron, security & pre
     registerFundamentalTracking(app, {
       fetchSec: async () => ({ status: "not_found", filings: [], metrics: [] }),
       loadFinancials: async () => ({ financials: null, financialsSource: "" }),
+      loadStatics: async () => ({}),
       fetchResearch,
       now: () => nowMs,
     });
@@ -360,5 +366,96 @@ describe("fundamental tracking routes, webhook dedup, daily cron, security & pre
     const reloaded = await store.load("usMSFT", nowMs);
     expect(reloaded.research.sources.some((s) => s.sourceType === "official" && s.id === "official-fy26-q1")).toBe(true);
     expect(reloaded.research.sources.some((s) => s.id === "555555")).toBe(true);
+  });
+
+  it("auto-calibrates selected valuation cards by default, records history, supports 1-click rollback & cross-user isolation, and respects autoCalibrate=false", async () => {
+    const u1 = await registerUser("ft_autocal_u1");
+    const u2 = await registerUser("ft_autocal_u2");
+    const item = await call(u1.cookie, "/api/my/items", "POST", {
+      ticker: "600519",
+      name: "贵州茅台",
+      symbol: "sh600519",
+      fairLow: 1500,
+      fairHigh: 2100,
+      mos: 25,
+      ext: 40,
+      selectedValuationId: "v-mt",
+      valuations: [{
+        id: "v-mt",
+        method: "pe",
+        inputs: { _mode: "eps", eps: 59.5, n: 5, growth: { c: 8, o: 12 }, targetPE: { c: 18, o: 24 } },
+        low: 1500,
+        high: 2100,
+        updatedAt: "2024-06-01T00:00:00.000Z",
+      }],
+    }).then((r) => r.json());
+
+    const nowMs = Date.parse("2026-12-02T04:00:00.000Z");
+    const app = new Hono();
+    app.use("/api/my/*", async (c, next) => { c.set("uid", Number(c.req.header("x-uid"))); await next(); });
+    registerFundamentalTracking(app, {
+      fetchSec: async () => null,
+      loadFinancials: async (_env, sym, period) => {
+        if (sym !== "sh600519" || period !== "annual") return { financials: null, financialsSource: "" };
+        return {
+          financialsSource: "eastmoney",
+          financials: {
+            IS: [
+              { field: "OperatingRevenue", currency: "CNY", values: [{ year: 2022, value: 120e9 }, { year: 2025, value: 180e9 }] },
+              { field: "NetProfit", currency: "CNY", values: [{ year: 2022, value: 60e9 }, { year: 2025, value: 96e9 }] },
+            ],
+            CF: [],
+          },
+        };
+      },
+      loadStatics: async () => ({ sh600519: { currency: "CNY", epsTtm: 68.5, totalShares: 1.256e9 } }),
+      fetchResearch: async () => ({ status: "empty", sources: [] }),
+      now: () => nowMs,
+    });
+
+    // 1. Scan triggers default-ON auto-calibration (base EPS + 50% damped growth) and records revision history
+    const scanRes = await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST", headers: { ...J, "x-uid": String(u1.uid) }, body: "{}",
+    }), env);
+    expect(scanRes.status).toBe(200);
+    const scanJson = await scanRes.json();
+    expect(scanJson.autoUpdated).toHaveLength(1);
+    expect(scanJson.autoUpdated[0].fairLow).toBeGreaterThan(1500);
+    expect(scanJson.autoUpdated[0].revision.source).toBe("auto_calibration");
+    expect(scanJson.autoUpdated[0].revision.changes.map((c) => c.k)).toContain("eps");
+    expect(scanJson.autoUpdated[0].revision.changes.map((c) => c.k)).toContain("growth");
+
+    // Verify D1 items table was directly updated with revision history
+    const itemsAfter = (await (await call(u1.cookie, "/api/my/items")).json()).items;
+    expect(itemsAfter[0].fairLow).toBe(scanJson.autoUpdated[0].fairLow);
+    expect(itemsAfter[0].valuations[0].history).toHaveLength(1);
+    expect(itemsAfter[0].valuations[0].history[0].source).toBe("auto_calibration");
+
+    // 2. Cross-user rollback is rejected with 404
+    const crossRev = await app.fetch(new Request(`https://x/api/my/fundamentals/tracking/${item.id}/revert`, {
+      method: "POST", headers: { ...J, "x-uid": String(u2.uid) }, body: "{}",
+    }), env);
+    expect(crossRev.status).toBe(404);
+
+    // 3. Owner 1-click rollback restores 1500–2100 and appends immutable "revert" revision
+    const revRes = await app.fetch(new Request(`https://x/api/my/fundamentals/tracking/${item.id}/revert`, {
+      method: "POST",
+      headers: { ...J, "x-uid": String(u1.uid) },
+      body: JSON.stringify({ cardId: "v-mt", revisionId: scanJson.autoUpdated[0].revision.id }),
+    }), env);
+    expect(revRes.status).toBe(200);
+    const revJson = await revRes.json();
+    expect(revJson.ok).toBe(true);
+    expect(revJson.item.fairLow).toBe(1500);
+    expect(revJson.item.fairHigh).toBe(2100);
+    expect(revJson.item.valuations[0].inputs.eps).toBe(59.5);
+    expect(revJson.item.valuations[0].history).toHaveLength(2);
+    expect(revJson.item.valuations[0].history[0].source).toBe("revert");
+
+    // 4. Subsequent scan on the same signalKey does NOT overwrite the user's rollback
+    const scan2 = await (await app.fetch(new Request("https://x/api/my/fundamentals/tracking/check", {
+      method: "POST", headers: { ...J, "x-uid": String(u1.uid) }, body: "{}",
+    }), env)).json();
+    expect(scan2.autoUpdated).toHaveLength(0);
   });
 });

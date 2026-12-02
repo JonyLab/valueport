@@ -30,6 +30,7 @@ const MAX_PROVIDER_RESPONSE_BYTES = 4096;
 const TEST_USAGE_KEY = "_alert_test_usage";
 const CHECK_USAGE_KEY = "_alert_check_usage";
 export const FUNDAMENTAL_ALERTS_KEY = "_alert_fundamental";
+export const AUTO_CALIBRATE_KEY = "_fund_auto_calibrate";
 const alertContext = (uid) => `alerts:${uid}`;
 
 function isMissingTableError(e) {
@@ -131,6 +132,15 @@ export async function decryptWebhook(env, uid, row, { selfHost = "" } = {}) {
 export async function readFundamentalAlertsEnabled(db, uid) {
   try {
     const r = await db.prepare("SELECT value FROM settings WHERE user_id=? AND key=?").bind(uid, FUNDAMENTAL_ALERTS_KEY).first();
+    return r ? r.value !== "0" : true;
+  } catch {
+    return true;
+  }
+}
+
+export async function readAutoCalibrateEnabled(db, uid) {
+  try {
+    const r = await db.prepare("SELECT value FROM settings WHERE user_id=? AND key=?").bind(uid, AUTO_CALIBRATE_KEY).first();
     return r ? r.value !== "0" : true;
   } catch {
     return true;
@@ -374,15 +384,16 @@ export function registerAlerts(
     c.header("Cache-Control", "no-store");
     const uid = c.get("uid");
     try {
-      const [row, states, fundamentalAlerts] = await Promise.all([
+      const [row, states, fundamentalAlerts, autoCalibrate] = await Promise.all([
         readConfigRow(c.env.DB, uid),
         readStates(c.env.DB, uid),
         readFundamentalAlertsEnabled(c.env.DB, uid),
+        readAutoCalibrateEnabled(c.env.DB, uid),
       ]);
-      return c.json({ config: { ...rowToConfig(row), fundamentalAlerts }, states });
+      return c.json({ config: { ...rowToConfig(row), fundamentalAlerts, autoCalibrate }, states });
     } catch (e) {
       if (isMissingTableError(e)) {
-        return c.json({ config: { ...rowToConfig(null), fundamentalAlerts: true }, states: [], migrationPending: true });
+        return c.json({ config: { ...rowToConfig(null), fundamentalAlerts: true, autoCalibrate: true }, states: [], migrationPending: true });
       }
       throw e;
     }
@@ -439,11 +450,17 @@ export function registerAlerts(
           "INSERT INTO settings (user_id,key,value) VALUES (?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value"
         ).bind(uid, FUNDAMENTAL_ALERTS_KEY, body.fundamentalAlerts ? "1" : "0").run();
       }
-      const [updated, fundamentalAlerts] = await Promise.all([
+      if (typeof body?.autoCalibrate === "boolean") {
+        await c.env.DB.prepare(
+          "INSERT INTO settings (user_id,key,value) VALUES (?,?,?) ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value"
+        ).bind(uid, AUTO_CALIBRATE_KEY, body.autoCalibrate ? "1" : "0").run();
+      }
+      const [updated, fundamentalAlerts, autoCalibrate] = await Promise.all([
         readConfigRow(c.env.DB, uid),
         readFundamentalAlertsEnabled(c.env.DB, uid),
+        readAutoCalibrateEnabled(c.env.DB, uid),
       ]);
-      return c.json({ ok: true, config: { ...rowToConfig(updated), fundamentalAlerts } });
+      return c.json({ ok: true, config: { ...rowToConfig(updated), fundamentalAlerts, autoCalibrate } });
     } catch (e) {
       if (isMissingTableError(e)) return c.json({ ok: false, error: "alert_storage_unavailable" }, 503);
       throw e;

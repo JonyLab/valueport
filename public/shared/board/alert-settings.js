@@ -61,6 +61,7 @@ export async function mountAlertSettings() {
   let config = {
     enabled: false,
     fundamentalAlerts: true,
+    autoCalibrate: true,
     zones: [...DEFAULT_ALERT_ZONES],
     cooldownHours: DEFAULT_COOLDOWN_HOURS,
     lang: LANG === "en" ? "en" : "zh",
@@ -124,6 +125,16 @@ export async function mountAlertSettings() {
     fundLabel.append(fundIn, el("span", "al-switch-track"), el("span", "al-switch-label", t("al_fund_enable")));
     fundRow.append(fundLabel);
     form.appendChild(fundRow);
+
+    // 1c. Auto-calibrate valuation toggle (default ON; writes revision log & supports 1-click rollback)
+    const autoCalRow = el("div", "al-toggle-row al-sub-toggle");
+    const autoCalLabel = el("label", "al-switch");
+    const autoCalIn = document.createElement("input");
+    autoCalIn.type = "checkbox";
+    autoCalIn.checked = config.autoCalibrate !== false;
+    autoCalLabel.append(autoCalIn, el("span", "al-switch-track"), el("span", "al-switch-label", t("al_auto_cal_enable")));
+    autoCalRow.append(autoCalLabel);
+    form.appendChild(autoCalRow);
 
     // 2. Target zones selector
     const zoneField = el("div", "field al-field");
@@ -206,7 +217,7 @@ export async function mountAlertSettings() {
 
     const setBusy = (v) => {
       busy = v;
-      saveBtn.disabled = testBtn.disabled = checkBtn.disabled = fundCheckBtn.disabled = clearBtn.disabled = enableIn.disabled = fundIn.disabled = v;
+      saveBtn.disabled = testBtn.disabled = checkBtn.disabled = fundCheckBtn.disabled = clearBtn.disabled = enableIn.disabled = fundIn.disabled = autoCalIn.disabled = v;
     };
     const showResult = (cls, text) => {
       result.className = "ai-result" + (cls ? " " + cls : "");
@@ -241,6 +252,7 @@ export async function mountAlertSettings() {
         const payload = {
           enabled: enableIn.checked,
           fundamentalAlerts: fundIn.checked,
+          autoCalibrate: autoCalIn.checked,
           zones,
           cooldownHours,
           lang: LANG === "en" ? "en" : "zh",
@@ -387,11 +399,14 @@ export async function mountAlertSettings() {
           return;
         }
         const pending = (j.states || []).filter((s) => s.pendingReview).length;
+        const autoCount = Array.isArray(j.autoUpdated) ? j.autoUpdated.length : 0;
         const msg = j.delivered
           ? t("al_fund_check_sent", j.checked || 0, j.triggered?.length || 0)
-          : t("al_fund_check_done", j.checked || 0, pending);
+          : autoCount > 0
+            ? t("al_fund_check_auto", j.checked || 0, autoCount, pending)
+            : t("al_fund_check_done", j.checked || 0, pending);
         showResult("ok", msg);
-        window.dispatchEvent(new CustomEvent("vp:fundamentals-updated", { detail: { states: j.states || [] } }));
+        window.dispatchEvent(new CustomEvent("vp:fundamentals-updated", { detail: { states: j.states || [], autoUpdated: j.autoUpdated || [] } }));
       } catch {
         showResult("bad", t("al_err_net"));
       } finally {

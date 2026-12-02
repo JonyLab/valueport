@@ -357,20 +357,36 @@ export function formatFundamentalReason(reason, lang = "zh") {
 export function formatFundamentalAnomaly(a, lang = "zh") {
   const zh = lang !== "en";
   if (!a || !a.code) return "";
+  const p = a.period ? `${a.period} ` : "";
   if (a.code === "revenue_drop") {
-    return zh ? `${a.period || ""} 营收同比下滑 ${a.pct}%` : `${a.period || ""} revenue fell ${a.pct}% YoY`;
+    return zh ? `${p}营收同比下滑 ${a.pct}%` : `${p}revenue fell ${a.pct}% YoY`;
   }
   if (a.code === "revenue_expansion") {
-    return zh ? `${a.period || ""} 营收同比加速增长 +${a.pct}%` : `${a.period || ""} revenue accelerated +${a.pct}% YoY`;
+    return zh ? `${p}营收同比加速增长 +${a.pct}%` : `${p}revenue accelerated +${a.pct}% YoY`;
+  }
+  if (a.code === "revenue_contraction" && !isFin(a.deltaPct) && isFin(a.pct)) {
+    return zh ? `${p}营收同比萎缩 ${a.pct}%` : `${p}revenue contracted ${a.pct}% YoY`;
   }
   if (a.code === "netIncome_drop") {
-    return zh ? `${a.period || ""} 净利润同比下滑 ${a.pct}%` : `${a.period || ""} net income dropped ${a.pct}% YoY`;
+    return zh ? `${p}净利润同比下滑 ${a.pct}%` : `${p}net income dropped ${a.pct}% YoY`;
   }
   if (a.code === "netIncome_expansion") {
-    return zh ? `${a.period || ""} 净利润同比增长 +${a.pct}%` : `${a.period || ""} net income rose +${a.pct}% YoY`;
+    return zh ? `${p}净利润同比增长 +${a.pct}%` : `${p}net income rose +${a.pct}% YoY`;
+  }
+  if (a.code === "ni_turned_loss") {
+    return zh ? `${p}净利润由盈转亏` : `${p}net income swung to a loss`;
+  }
+  if (a.code === "fcf_drop") {
+    return zh ? `${p}自由现金流同比下滑 ${a.pct}%` : `${p}FCF fell ${a.pct}% YoY`;
+  }
+  if (a.code === "fcf_expansion") {
+    return zh ? `${p}自由现金流同比大幅扩张 +${a.pct}%` : `${p}FCF expanded +${a.pct}% YoY`;
+  }
+  if (a.code === "fcf_turned_negative" && !isFin(a.currentValue)) {
+    return zh ? `${p}自由现金流由正转负` : `${p}FCF turned negative`;
   }
   if (a.code === "margin_compression") {
-    return zh ? `${a.period || ""} 营业利润率同比收窄 ${a.pp} 个百分点` : `${a.period || ""} operating margin narrowed ${a.pp} pp YoY`;
+    return zh ? `${p}营业利润率同比收窄 ${a.pp} 个百分点` : `${p}operating margin narrowed ${a.pp} pp YoY`;
   }
   return formatAnomalyText(a, lang);
 }
@@ -383,14 +399,30 @@ export function buildFundamentalAlertMessage(triggered, { board = null, lang = "
     ? `[ValuePort] 基本面动态跟踪提醒（${triggered.length} 只标的）${boardTitle ? ` · ${boardTitle}` : ""}`
     : `[ValuePort] Fundamental tracking alert (${triggered.length} ${triggered.length === 1 ? "stock" : "stocks"})${boardTitle ? ` · ${boardTitle}` : ""}`;
   const footer = zh
-    ? "提示：可前往标的详情页使用「动态校准」预览并一键更新估值区间。"
-    : "Tip: Open the stock detail page and use Calibrate to preview & update your valuation.";
+    ? "提示：所有自动更新均已记入估值修订记录，可在看板查看明细或一键回滚。"
+    : "Tip: All automatic updates are logged in valuation revision history with 1-click rollback on your board.";
   const overflowLine = (n) => (zh ? `…其余 ${n} 只标的请在看板查看` : `…and ${n} more — view on your board`);
 
   const formatLine = (it) => {
     const label = it.name ? `${clip(it.name, 36)} (${clip(it.ticker || it.symbol, 20)})` : clip(it.ticker || it.symbol, 24);
-    const tag = it.status === "review_needed" ? (zh ? "建议复核估值" : "Review needed") : (zh ? "基本面关注" : "Watch");
     const srcPart = [it.latestLabel, it.latestDate].filter(Boolean).join(" ");
+    const ac = it.autoCalibration;
+    if (ac && !ac.revertedAt) {
+      const single = ac.scenarioMode === "single";
+      const fmtR = (lo, hi) => (single ? String(lo) : `${lo}–${hi}`);
+      const delta = typeof ac.deltaMidPct === "number" && Number.isFinite(ac.deltaMidPct)
+        ? ` (${ac.deltaMidPct > 0 ? "+" : ""}${ac.deltaMidPct}%)`
+        : "";
+      const chSummary = Array.isArray(ac.changes) && ac.changes.length
+        ? ac.changes.slice(0, 2).map((c) => `${c.label}: ${c.before}→${c.after}`).join(zh ? "；" : "; ")
+        : "";
+      const tag = zh ? "已自动校准" : "Auto-calibrated";
+      const rangeText = `${fmtR(ac.low, ac.high)} → ${fmtR(ac.nextLow, ac.nextHigh)}${delta}`;
+      return zh
+        ? `• ${label} [${tag}]${srcPart ? ` · ${srcPart}` : ""}：${rangeText}${chSummary ? `（${chSummary}）` : ""}`
+        : `• ${label} [${tag}]${srcPart ? ` · ${srcPart}` : ""}: ${rangeText}${chSummary ? ` (${chSummary})` : ""}`;
+    }
+    const tag = it.status === "review_needed" ? (zh ? "建议复核估值" : "Review needed") : (zh ? "基本面关注" : "Watch");
     const topSignal = it.anomalies?.[0]
       ? formatFundamentalAnomaly(it.anomalies[0], lang)
       : it.newsSignals?.[0]

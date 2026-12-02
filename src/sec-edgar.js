@@ -17,8 +17,8 @@ import {
   evaluateEarningsCalibration,
 } from "../public/shared/sec-earnings.js";
 
-// SEC Fair Access Policy requires an identifying User-Agent with contact information.
-const DEFAULT_SEC_USER_AGENT = "ValuePort/1.0 (valueport@jonylab.dev; https://github.com/JonyLab/valueport)";
+// SEC Fair Access Policy requires an identifying User-Agent with contact information (avoid URLs/semicolons that trigger Akamai 403).
+const DEFAULT_SEC_USER_AGENT = "ValuePort/1.0 (valueport@jonylab.dev)";
 const SEC_HOSTS = new Set(["www.sec.gov", "data.sec.gov"]);
 const TICKERS_URL = "https://www.sec.gov/files/company_tickers.json";
 const TICKERS_CACHE_KEY = "https://sec-edgar.internal/tickers/v1";

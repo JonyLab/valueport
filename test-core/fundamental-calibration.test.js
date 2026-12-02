@@ -5,6 +5,8 @@ import {
   buildRevisionEntry,
   proposeValuationCalibration,
   simulateCalibration,
+  autoCalibrateItem,
+  revertValuationRevision,
   MAX_HISTORY_ENTRIES,
 } from "../public/shared/valuation/calibrate.js";
 import { valuationChange } from "../public/shared/valuation/save.js";
@@ -12,6 +14,7 @@ import {
   evaluateFinancialsTracking,
   extractNewsSignals,
   evaluateFundamentalState,
+  formatFundamentalAnomaly,
   buildFundamentalAlertMessage,
 } from "../public/shared/fundamental-tracking.js";
 import { unwrapManagementResearch, extractTtmDps } from "../public/shared/board/calibration-ui.js";
@@ -378,5 +381,123 @@ describe("fundamental tracking & multi-source signal merger", () => {
     expect(msg.text.length).toBeLessThanOrEqual(1900);
     expect(new TextEncoder().encode(msg.text).length).toBeLessThanOrEqual(2048);
     expect(msg.text).toContain("基本面动态跟踪提醒");
+  });
+
+  it("formats all financial-feed anomaly codes without raw keys or empty dashes", () => {
+    const cases = [
+      { code: "fcf_expansion", period: "FY2026", pct: 37.8 },
+      { code: "fcf_drop", period: "FY2026", pct: -42.1 },
+      { code: "ni_turned_loss", period: "FY2026" },
+      { code: "fcf_turned_negative", period: "FY2026" },
+      { code: "revenue_contraction", period: "2026Q3", pct: -14.2 },
+    ];
+    for (const a of cases) {
+      const zh = formatFundamentalAnomaly(a, "zh");
+      const en = formatFundamentalAnomaly(a, "en");
+      expect(zh).not.toBe(a.code);
+      expect(en).not.toBe(a.code);
+      expect(zh).not.toContain("—");
+      expect(en).not.toContain("—");
+    }
+    expect(formatFundamentalAnomaly({ code: "fcf_expansion", period: "FY2026", pct: 37.8 }, "zh")).toContain("+37.8%");
+  });
+
+  it("autoCalibrateItem applies base facts + 50% damped assumptions, records rollback snapshot, deduplicates by signalKey, and reverts cleanly", () => {
+    const item = {
+      id: 99,
+      symbol: "usAAPL",
+      ticker: "AAPL",
+      name: "Apple",
+      fairLow: 140,
+      fairHigh: 210,
+      selectedValuationId: "card-1",
+      valuations: [structuredClone(SAMPLE_FCFF_CARD)],
+    };
+    const annualFinancials = {
+      IS: [
+        { field: "OperatingRevenue", currency: "USD", values: [{ year: 2023, value: 80e9 }, { year: 2024, value: 95e9 }, { year: 2025, value: 112e9 }, { year: 2026, value: 130e9 }] },
+        { field: "OperatingIncome", currency: "USD", values: [{ year: 2026, value: 39e9 }] },
+      ],
+      BS: [],
+      CF: [],
+    };
+    const res = autoCalibrateItem({
+      item,
+      ctx: { currency: "USD", shares: 1e9 },
+      annualFinancials,
+      financialsSource: "eastmoney",
+      signalKey: "fin:FY2026:watch",
+      latestLabel: "FY2026",
+      latestDate: "2026-12-31",
+      includeAssumptions: true,
+      lang: "zh",
+      at: "2026-12-02T00:00:00.000Z",
+    });
+    expect(res.updated).toBe(true);
+    expect(res.revision.source).toBe("auto_calibration");
+    expect(res.revision.signalKey).toBe("fin:FY2026:watch");
+    expect(res.revision.prevInputs).toMatchObject({ revenue: 100e9, growth: { c: 8, o: 12 }, opMargin: { c: 20, o: 24 } });
+    // Both baseline (revenue) AND 50%-damped forward assumptions (growth, opMargin) were applied
+    const changedKeys = res.revision.changes.map((c) => c.k);
+    expect(changedKeys).toContain("revenue");
+    expect(changedKeys).toContain("growth");
+    expect(changedKeys).toContain("opMargin");
+    expect(res.fairLow).toBeGreaterThan(140);
+
+    // Webhook digest formats auto-calibrated items clearly
+    const digest = buildFundamentalAlertMessage([{
+      itemId: 99, symbol: "usAAPL", ticker: "AAPL", name: "Apple",
+      status: "watch", latestLabel: "FY2026", latestDate: "2026-12-31",
+      autoCalibration: { ...res.revision, deltaMidPct: res.deltaMidPct },
+    }], { lang: "zh" });
+    expect(digest.text).toContain("已自动校准");
+    expect(digest.text).toContain("140–210 →");
+
+    // Re-running autoCalibrateItem with the same signalKey is a no-op (deduplicated)
+    const updatedItem = { ...item, fairLow: res.fairLow, fairHigh: res.fairHigh, valuations: res.nextValuations };
+    const dup = autoCalibrateItem({
+      item: updatedItem,
+      ctx: { currency: "USD", shares: 1e9 },
+      annualFinancials,
+      signalKey: "fin:FY2026:watch",
+      lang: "zh",
+    });
+    expect(dup.updated).toBe(false);
+    expect(dup.reason).toBe("already_calibrated_for_signal");
+
+    // Lossless 1-click rollback restores exact prior inputs & range and logs immutable "revert" entry
+    const rev = revertValuationRevision({
+      item: updatedItem,
+      cardId: "card-1",
+      revisionId: res.revision.id,
+      at: "2026-12-02T01:00:00.000Z",
+      lang: "zh",
+    });
+    expect(rev.ok).toBe(true);
+    expect(rev.fairLow).toBe(140);
+    expect(rev.fairHigh).toBe(210);
+    const cardAfterRevert = rev.nextValuations[0];
+    expect(cardAfterRevert.inputs.revenue).toBe(100e9);
+    expect(cardAfterRevert.inputs.growth).toEqual({ c: 8, o: 12 });
+    expect(cardAfterRevert.history).toHaveLength(2);
+    expect(cardAfterRevert.history[0].source).toBe("revert");
+    expect(cardAfterRevert.history[1].revertedAt).toBe("2026-12-02T01:00:00.000Z");
+
+    // Even after rollback, same signalKey will NOT overwrite user's rollback on the next scan
+    const revertedItem = { ...updatedItem, fairLow: rev.fairLow, fairHigh: rev.fairHigh, valuations: rev.nextValuations };
+    const afterRevert = autoCalibrateItem({
+      item: revertedItem,
+      ctx: { currency: "USD", shares: 1e9 },
+      annualFinancials,
+      signalKey: "fin:FY2026:watch",
+      lang: "zh",
+    });
+    expect(afterRevert.updated).toBe(false);
+    expect(afterRevert.reason).toBe("already_calibrated_for_signal");
+
+    // Double-revert is rejected
+    const rev2 = revertValuationRevision({ item: revertedItem, cardId: "card-1", revisionId: res.revision.id });
+    expect(rev2.ok).toBe(false);
+    expect(rev2.error).toBe("already_reverted");
   });
 });
