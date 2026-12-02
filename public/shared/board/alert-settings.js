@@ -60,6 +60,8 @@ export async function mountAlertSettings() {
 
   let config = {
     enabled: false,
+    fundamentalAlerts: true,
+    autoCalibrate: true,
     zones: [...DEFAULT_ALERT_ZONES],
     cooldownHours: DEFAULT_COOLDOWN_HOURS,
     lang: LANG === "en" ? "en" : "zh",
@@ -113,6 +115,26 @@ export async function mountAlertSettings() {
     });
     topRow.append(toggleLabel, badge);
     form.appendChild(topRow);
+
+    // 1b. Fundamental & filings alert toggle
+    const fundRow = el("div", "al-toggle-row al-sub-toggle");
+    const fundLabel = el("label", "al-switch");
+    const fundIn = document.createElement("input");
+    fundIn.type = "checkbox";
+    fundIn.checked = config.fundamentalAlerts !== false;
+    fundLabel.append(fundIn, el("span", "al-switch-track"), el("span", "al-switch-label", t("al_fund_enable")));
+    fundRow.append(fundLabel);
+    form.appendChild(fundRow);
+
+    // 1c. Auto-calibrate valuation toggle (default ON; writes revision log & supports 1-click rollback)
+    const autoCalRow = el("div", "al-toggle-row al-sub-toggle");
+    const autoCalLabel = el("label", "al-switch");
+    const autoCalIn = document.createElement("input");
+    autoCalIn.type = "checkbox";
+    autoCalIn.checked = config.autoCalibrate !== false;
+    autoCalLabel.append(autoCalIn, el("span", "al-switch-track"), el("span", "al-switch-label", t("al_auto_cal_enable")));
+    autoCalRow.append(autoCalLabel);
+    form.appendChild(autoCalRow);
 
     // 2. Target zones selector
     const zoneField = el("div", "field al-field");
@@ -186,6 +208,7 @@ export async function mountAlertSettings() {
     const saveBtn = el("button", "btn primary", t("al_save")); saveBtn.type = "button";
     const testBtn = el("button", "btn", t("al_test")); testBtn.type = "button";
     const checkBtn = el("button", "btn", t("al_check")); checkBtn.type = "button";
+    const fundCheckBtn = el("button", "btn", t("al_fund_check")); fundCheckBtn.type = "button";
     const clearBtn = el("button", "btn ghost", t("al_clear")); clearBtn.type = "button";
     clearBtn.hidden = !config.webhookConfigured;
     const result = el("span", "ai-result");
@@ -194,7 +217,7 @@ export async function mountAlertSettings() {
 
     const setBusy = (v) => {
       busy = v;
-      saveBtn.disabled = testBtn.disabled = checkBtn.disabled = clearBtn.disabled = enableIn.disabled = v;
+      saveBtn.disabled = testBtn.disabled = checkBtn.disabled = fundCheckBtn.disabled = clearBtn.disabled = enableIn.disabled = fundIn.disabled = autoCalIn.disabled = v;
     };
     const showResult = (cls, text) => {
       result.className = "ai-result" + (cls ? " " + cls : "");
@@ -228,6 +251,8 @@ export async function mountAlertSettings() {
       try {
         const payload = {
           enabled: enableIn.checked,
+          fundamentalAlerts: fundIn.checked,
+          autoCalibrate: autoCalIn.checked,
           zones,
           cooldownHours,
           lang: LANG === "en" ? "en" : "zh",
@@ -358,7 +383,38 @@ export async function mountAlertSettings() {
       }, LANG);
     }
 
-    acts.append(saveBtn, testBtn, checkBtn, clearBtn, result);
+    fundCheckBtn.addEventListener("click", async () => {
+      if (busy) return;
+      setBusy(true);
+      showResult("", t("al_fund_checking"));
+      try {
+        const r = await fetch("/api/my/fundamentals/tracking/check", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ notify: Boolean(config.enabled && config.webhookConfigured && config.fundamentalAlerts !== false) }),
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          showResult("bad", t("al_check_fail", mapApiError(j.error || String(r.status))));
+          return;
+        }
+        const pending = (j.states || []).filter((s) => s.pendingReview).length;
+        const autoCount = Array.isArray(j.autoUpdated) ? j.autoUpdated.length : 0;
+        const msg = j.delivered
+          ? t("al_fund_check_sent", j.checked || 0, j.triggered?.length || 0)
+          : autoCount > 0
+            ? t("al_fund_check_auto", j.checked || 0, autoCount, pending)
+            : t("al_fund_check_done", j.checked || 0, pending);
+        showResult("ok", msg);
+        window.dispatchEvent(new CustomEvent("vp:fundamentals-updated", { detail: { states: j.states || [], autoUpdated: j.autoUpdated || [] } }));
+      } catch {
+        showResult("bad", t("al_err_net"));
+      } finally {
+        setBusy(false);
+      }
+    });
+
+    acts.append(saveBtn, testBtn, checkBtn, fundCheckBtn, clearBtn, result);
     form.appendChild(acts);
 
     // 6. Status metadata strip

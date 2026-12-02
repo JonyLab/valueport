@@ -51,6 +51,68 @@ async function fetchLogo(url, minBytes = 0) {
   return buf.byteLength >= minBytes ? { buf, type } : null;
 }
 
+// Canonical financial statement loader shared by /api/financials and fundamental tracking.
+// Longbridge primary when credentials exist; Eastmoney F10 free fallback across A/HK/US.
+export async function loadFinancialsForSymbol(env, symbol, period = "annual") {
+  const isAnnual = period !== "quarter";
+  const report = isAnnual ? "af" : "qf";
+  const haveCreds = hasLongbridgeCreds(env);
+  const hasData = (f) => !!(f && (f.IS || f.BS || f.CF));
+  let financials = null, valuationRefs = null, deducted = null, adjEps = null, dividends = null, financialsSource = null;
+  if (symbol) {
+    try {
+      if (isAnnual) {
+        const [f, vr, dni, aeps, div] = await Promise.all([
+          haveCreds ? fetchLongbridgeFinancials(env, symbol, report) : null,
+          haveCreds ? fetchValuationRefs(env, symbol) : null,
+          fetchDeductedNetIncome(symbol),
+          fetchAdjustedEps(env, symbol),
+          fetchDividendHistory(symbol),
+        ]);
+        financials = f; valuationRefs = vr; deducted = dni; adjEps = aeps; dividends = div;
+      } else if (haveCreds) {
+        financials = await fetchLongbridgeFinancials(env, symbol, report);
+      }
+    } catch (e) { console.error("financials failed:", e && e.message); financials = null; }
+    if (hasData(financials)) financialsSource = "longbridge";
+    else {
+      financials = await fetchEastmoneyFinancials(symbol, report);
+      if (hasData(financials)) financialsSource = "eastmoney";
+    }
+  }
+  const latest = pickLatestAnnual(financials);
+  if (Number.isFinite(deducted)) latest.deductedNetIncome = deducted;
+  if (Number.isFinite(adjEps)) latest.adjustedEps = adjEps;
+  return { financials, latest, valuationRefs, dividends, financialsSource, ok: hasData(financials) };
+}
+
+// 标的中英文名 + 静态信息（总股本、TTM EPS 等，估值计算器与自动校准共用）。优先长桥；长桥未配置或缺项的，用腾讯行情串补
+export async function getStaticsForSymbols(env, symbols) {
+  const syms = [...new Set((symbols || []).map((s) => String(s || "").trim()).filter((s) => s && s.length <= 16))].slice(0, 50);
+  if (!syms.length) return {};
+  let names = {};
+  if (hasLongbridgeCreds(env)) {
+    try { names = await fetchLongbridgeNames(env, syms); }
+    catch (e) { console.error("longbridge names failed:", e && e.message); names = {}; }
+  }
+  const missing = syms.filter((s) => !(names[s] && names[s].en && Number(names[s].totalShares) > 0 && Number(names[s].high52) > 0));
+  if (missing.length) {
+    let tc = {};
+    try { tc = parseTencentStatics(await fetchGbk("https://qt.gtimg.cn/q=" + missing.join(",")), missing); } catch { tc = {}; }
+    for (const s of missing) {
+      if (!tc[s]) continue;
+      const cur = names[s] || {};
+      const pick = (k) => (cur[k] !== undefined && cur[k] !== null && cur[k] !== "" && !(typeof cur[k] === "number" && !Number.isFinite(cur[k])) ? cur[k] : tc[s][k]);
+      names[s] = {
+        ...cur, cn: pick("cn"), en: pick("en"), currency: pick("currency"),
+        totalShares: Number(cur.totalShares) > 0 ? cur.totalShares : tc[s].totalShares, epsTtm: pick("epsTtm"),
+        peTtm: pick("peTtm"), high52: pick("high52"), low52: pick("low52"),
+      };
+    }
+  }
+  return names;
+}
+
 export function registerMarketRoutes(app) {
   app.get("/api/quotes", async (c) => {
     const symbols = (c.req.query("symbols") || "").split(",").map((s) => s.trim()).filter((s) => s && s.length <= 16).slice(0, 50);
@@ -61,30 +123,9 @@ export function registerMarketRoutes(app) {
     return c.json({ quotes, prevClose, source, ts: new Date().toISOString() });
   });
 
-  // 标的中英文名 + 静态信息（总股本、TTM EPS 等，估值计算器要用）。优先长桥；长桥未配置或缺项的，用腾讯行情串补
   app.get("/api/names", async (c) => {
     const symbols = (c.req.query("symbols") || "").split(",").map((s) => s.trim()).filter((s) => s && s.length <= 16).slice(0, 50);
-    if (!symbols.length) return c.json({ names: {} });
-    let names = {};
-    if (hasLongbridgeCreds(c.env)) {
-      try { names = await fetchLongbridgeNames(c.env, symbols); }
-      catch (e) { console.error("longbridge names failed:", e && e.message); names = {}; }
-    }
-    const missing = symbols.filter((s) => !(names[s] && names[s].en && Number(names[s].totalShares) > 0 && Number(names[s].high52) > 0));
-    if (missing.length) {
-      let tc = {};
-      try { tc = parseTencentStatics(await fetchGbk("https://qt.gtimg.cn/q=" + missing.join(",")), missing); } catch { tc = {}; }
-      for (const s of missing) {
-        if (!tc[s]) continue;
-        const cur = names[s] || {};
-        const pick = (k) => (cur[k] !== undefined && cur[k] !== null && cur[k] !== "" && !(typeof cur[k] === "number" && !Number.isFinite(cur[k])) ? cur[k] : tc[s][k]);
-        names[s] = {
-          ...cur, cn: pick("cn"), en: pick("en"), currency: pick("currency"),
-          totalShares: Number(cur.totalShares) > 0 ? cur.totalShares : tc[s].totalShares, epsTtm: pick("epsTtm"),
-          peTtm: pick("peTtm"), high52: pick("high52"), low52: pick("low52"),
-        };
-      }
-    }
+    const names = await getStaticsForSymbols(c.env, symbols);
     c.header("Cache-Control", "public, max-age=86400"); // 名称基本不变，可缓存一天
     return c.json({ names });
   });
@@ -122,36 +163,7 @@ export function registerMarketRoutes(app) {
   app.get("/api/financials", async (c) => {
     const symbol = (c.req.query("symbol") || "").trim();
     const isAnnual = c.req.query("period") !== "quarter";
-    const report = isAnnual ? "af" : "qf";
-    const haveCreds = hasLongbridgeCreds(c.env);
-    const hasData = (f) => !!(f && (f.IS || f.BS || f.CF));
-    let financials = null, valuationRefs = null, deducted = null, adjEps = null, dividends = null, financialsSource = null;
-    if (symbol) {
-      try {
-        if (isAnnual) {
-          // 扣非(东财·A股)、调整后EPS(Finnhub·美股)、逐年派息(东财·全市场)均与长桥并行拉取;免费、各自失败不影响其余
-          const [f, vr, dni, aeps, div] = await Promise.all([
-            haveCreds ? fetchLongbridgeFinancials(c.env, symbol, report) : null,
-            haveCreds ? fetchValuationRefs(c.env, symbol) : null,
-            fetchDeductedNetIncome(symbol),
-            fetchAdjustedEps(c.env, symbol),
-            fetchDividendHistory(symbol),
-          ]);
-          financials = f; valuationRefs = vr; deducted = dni; adjEps = aeps; dividends = div;
-        } else if (haveCreds) {
-          financials = await fetchLongbridgeFinancials(c.env, symbol, report);
-        }
-      } catch (e) { console.error("financials failed:", e && e.message); financials = null; }
-      if (hasData(financials)) financialsSource = "longbridge";
-      else {
-        financials = await fetchEastmoneyFinancials(symbol, report);
-        if (hasData(financials)) financialsSource = "eastmoney";
-      }
-    }
-    const latest = pickLatestAnnual(financials);
-    if (Number.isFinite(deducted)) latest.deductedNetIncome = deducted;
-    if (Number.isFinite(adjEps)) latest.adjustedEps = adjEps;
-    const ok = hasData(financials);
+    const { financials, latest, valuationRefs, dividends, financialsSource, ok } = await loadFinancialsForSymbol(c.env, symbol, isAnnual ? "annual" : "quarter");
     const divMissing = isAnnual && /^(sh|sz|bj|hk|us)/i.test(symbol) && !dividends;
     const maxAge = !ok ? 0 : (divMissing || financialsSource !== "longbridge" ? 3600 : 86400);
     c.header("Cache-Control", maxAge ? `public, max-age=${maxAge}` : "no-store");

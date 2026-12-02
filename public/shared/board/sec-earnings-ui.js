@@ -65,7 +65,7 @@ function deltaClass(key, pct) {
   return pct > 0 ? "sec-delta-pos" : "sec-delta-neg";
 }
 
-function renderCalibrationCard(data, item, onGoValuation) {
+function renderCalibrationCard(data, item, onGoValuation, onCalibrate) {
   const cal = data.calibration;
   if (!cal) return null;
   const card = el("div", `sec-card sec-cal sec-cal-${cal.status}`);
@@ -77,12 +77,23 @@ function renderCalibrationCard(data, item, onGoValuation) {
   left.append(el("span", "sec-sec-title", t("sec_cal_heading")), pill);
   head.appendChild(left);
 
-  if (onGoValuation) {
-    const go = el("button", "btn sm");
-    go.type = "button";
-    go.append(ri("scales-3-line"), document.createTextNode(t("sec_open_valuation")));
-    go.addEventListener("click", onGoValuation);
-    head.appendChild(go);
+  if (onCalibrate || onGoValuation) {
+    const actWrap = el("div", "sec-cal-acts");
+    if (onCalibrate) {
+      const calBtn = el("button", "btn sm primary");
+      calBtn.type = "button";
+      calBtn.append(ri("equalizer-line"), document.createTextNode(t("cal_open_btn")));
+      calBtn.addEventListener("click", onCalibrate);
+      actWrap.appendChild(calBtn);
+    }
+    if (onGoValuation) {
+      const go = el("button", "btn sm");
+      go.type = "button";
+      go.append(ri("scales-3-line"), document.createTextNode(t("sec_open_valuation")));
+      go.addEventListener("click", onGoValuation);
+      actWrap.appendChild(go);
+    }
+    head.appendChild(actWrap);
   }
   card.appendChild(head);
 
@@ -406,7 +417,7 @@ function renderFilingsSection(data) {
   return sec;
 }
 
-export function renderSecEarningsPanel(item, panel, { onGoValuation } = {}) {
+export function renderSecEarningsPanel(item, panel, { onGoValuation, onCalibrate } = {}) {
   const cfg = item.cfg || {};
   const symbol = cfg.symbol || cfg.ticker || "";
   const parsed = parseUsTicker(symbol);
@@ -475,7 +486,7 @@ export function renderSecEarningsPanel(item, panel, { onGoValuation } = {}) {
       topBar.append(entityInfo, refreshBtn);
       root.appendChild(topBar);
 
-      const calCard = renderCalibrationCard(data, item, onGoValuation);
+      const calCard = renderCalibrationCard(data, item, onGoValuation, onCalibrate);
       if (calCard) root.appendChild(calCard);
 
       if (data.filings?.length) {

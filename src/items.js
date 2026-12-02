@@ -2,6 +2,7 @@ import { REVIEW_VERSION, cleanReviewEvidence } from "../public/shared/valuation/
 import { metricKey } from "../public/shared/metric-spark.js";
 import { cleanThesis } from "../public/shared/valuation/thesis.js";
 import { cleanManagementResearch } from "../public/shared/valuation/management-research.js";
+import { cleanHistory } from "../public/shared/valuation/calibrate.js";
 
 // 估值方法白名单（与 public/shared/valuation/* 的 model.key 一致）
 import { validValuationRange } from "../public/shared/valuation/save.js";
@@ -41,6 +42,7 @@ function validateValuations(raw) {
       segments: (card.segments && typeof card.segments === "object" && !Array.isArray(card.segments)) ? card.segments : {},
       updatedAt: typeof card.updatedAt === "string" ? card.updatedAt : "",
       ...(typeof card.reviewedAt === "string" && card.reviewedAt ? { reviewedAt: card.reviewedAt.slice(0, 40) } : {}), // 手动「标记已复核」的时间
+      ...(cleanHistory(card.history).length ? { history: cleanHistory(card.history) } : {}),
       ...(cleanReview(card.review, card.method) ? { review: cleanReview(card.review, card.method) } : {}) });
   }
   return { ok: true, value: out };

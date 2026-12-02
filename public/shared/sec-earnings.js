@@ -339,7 +339,9 @@ function pickLatestAndComparatives(observations) {
   const priorQoQ = (current.periodType === "quarter" || current.periodType === "instant")
     ? findPriorByTargetDays(observations, current, 70, 120, 91)
     : null;
-  return { current, priorYoY, priorQoQ };
+  const latestAnnual = sorted.find((o) => o.periodType === "annual") || null;
+  const priorAnnual = latestAnnual ? findPriorByTargetDays(observations, latestAnnual, 330, 400, 365) : null;
+  return { current, priorYoY, priorQoQ, latestAnnual, priorAnnual };
 }
 
 export function computeDelta(currentVal, priorVal) {
@@ -396,6 +398,7 @@ function buildDerivedFcfMetric(ocfObsList, capexObsList) {
   if (!picked) return null;
   const yoy = computeDelta(picked.current.value, picked.priorYoY?.value);
   const qoq = computeDelta(picked.current.value, picked.priorQoQ?.value);
+  const annualYoy = computeDelta(picked.latestAnnual?.value, picked.priorAnnual?.value);
   return {
     key: "fcf",
     isDerived: true,
@@ -407,6 +410,7 @@ function buildDerivedFcfMetric(ocfObsList, capexObsList) {
     current: { ...cleanObs(picked.current), components: picked.current.components },
     priorYoY: picked.priorYoY ? { ...cleanObs(picked.priorYoY), components: picked.priorYoY.components } : null,
     priorQoQ: picked.priorQoQ ? { ...cleanObs(picked.priorQoQ), components: picked.priorQoQ.components } : null,
+    ...(picked.latestAnnual ? { latestAnnual: { ...cleanObs(picked.latestAnnual), components: picked.latestAnnual.components, yoyPct: annualYoy.pct } } : {}),
     derived: {
       yoyChange: yoy.change,
       yoyPct: yoy.pct,
@@ -439,6 +443,7 @@ export function extractXbrlMetrics(companyFacts, cik, filings = []) {
       : (obs) => obs?.value;
     const yoy = computeDelta(deltaVal(picked.current), deltaVal(picked.priorYoY));
     const qoq = computeDelta(deltaVal(picked.current), deltaVal(picked.priorQoQ));
+    const annualYoy = computeDelta(deltaVal(picked.latestAnnual), deltaVal(picked.priorAnnual));
     metrics.push({
       key: def.key,
       isDerived: false,
@@ -449,6 +454,7 @@ export function extractXbrlMetrics(companyFacts, cik, filings = []) {
       current: cleanObs(picked.current),
       priorYoY: cleanObs(picked.priorYoY),
       priorQoQ: cleanObs(picked.priorQoQ),
+      ...(picked.latestAnnual ? { latestAnnual: { ...cleanObs(picked.latestAnnual), yoyPct: annualYoy.pct } } : {}),
       derived: {
         yoyChange: yoy.change,
         yoyPct: yoy.pct,
