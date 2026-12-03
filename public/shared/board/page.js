@@ -25,6 +25,7 @@ import { mountAiSettings } from "/shared/board/ai-settings.js";
 import { mountAlertSettings } from "/shared/board/alert-settings.js";
 import { renderSecEarningsPanel } from "/shared/board/sec-earnings-ui.js";
 import { openCalibrationModal, renderRevisionHistory } from "/shared/board/calibration-ui.js";
+import { mountValuationHistoryChart } from "/shared/board/valuation-history-chart.js";
 import { formatFundamentalAnomaly, formatFundamentalReason } from "/shared/fundamental-tracking.js";
 
 applyI18n(); // 静态文案先按当前语言渲染
@@ -1898,6 +1899,25 @@ function assumeSummary(model, inputs) {
   return parts.join(" · ");
 }
 
+// 按需取前复权历史日线（按 item 内存缓存本会话，用于估值与股价联动图）。
+function loadPriceHistory(item, force = false) {
+  if (!force && item._priceHistory && Array.isArray(item._priceHistory.points) && item._priceHistory.points.length) {
+    return Promise.resolve(item._priceHistory);
+  }
+  const sym = item?.cfg?.symbol || "";
+  if (!sym) return Promise.resolve({ ok: false, points: [] });
+  return fetch(`/api/price-history?symbol=${encodeURIComponent(sym)}&days=750`)
+    .then((r) => r.json())
+    .then((j) => {
+      if (j && j.ok && Array.isArray(j.points) && j.points.length) {
+        item._priceHistory = j;
+        return j;
+      }
+      return { ok: false, points: [] };
+    })
+    .catch(() => ({ ok: false, points: [] }));
+}
+
 // 按需取财报（按 period 在 item 上内存缓存本会话）。返回 { financials, latest }。
 function loadFinancials(item, period) {
   item._financials = item._financials || {};
@@ -1971,8 +1991,24 @@ function renderValuationPanel(item, panel, idBlock) {
     const cards = item.cfg.valuations || [];
     // 真正空态（无卡片且未直接设定区间）：用图标 + 标题 + 说明 + 主行动,而不是一排"—"摘要
     if (!cards.length && !hasFairRange(item.cfg)) { panel.appendChild(emptyValuations()); return; }
-    // 估值区间对照图 + 估值卡片
+    // 估值区间对照图 + 估值与股价走势图 + 估值卡片
     if (cards.length) panel.appendChild(valuationMap(cards)); // 只有手动区间、没有估值卡时，对照图没有可比的内容
+    if (cards.length) {
+      panel.appendChild(mountValuationHistoryChart({
+        item,
+        cards,
+        selectedCardId: item.cfg.selectedValuationId,
+        loadPriceHistory,
+        verdictFn: (px, lo, hi, mode) => verdictOf({
+          ...item.cfg,
+          price: px,
+          fairLow: lo,
+          fairHigh: hi,
+          ...(mode === "single" || lo === hi ? { scenarioMode: "single" } : {}),
+        }, VMSGS),
+        lang: LANG,
+      }));
+    }
 
     const head = document.createElement("div"); head.className = "vsec-head";
     head.innerHTML = `<span class="vsec-title">${LANG === "zh" ? "估值卡片" : "Valuation cards"}</span><span class="vsec-sub"></span>`;

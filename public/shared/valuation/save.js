@@ -21,6 +21,7 @@ export function valuationChange(cfg, cardId, value, id = crypto.randomUUID(), at
   const prevCard = cardId ? cards.find((card) => card.id === cardId) : null;
   const cleanValue = { ...value };
   delete cleanValue.calibrationMeta;
+  delete cleanValue.revisionReason;
   const prevHistory = cleanHistory(prevCard?.history);
   const rev = prevCard ? buildRevisionEntry({ prevCard, nextValue: value, at, lang }) : null;
   const history = rev ? [rev, ...prevHistory].slice(0, MAX_HISTORY_ENTRIES) : prevHistory;

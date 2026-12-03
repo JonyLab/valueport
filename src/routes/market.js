@@ -1,5 +1,15 @@
 // Public market data proxy routes: quotes, symbol names/statics, stock & broker logos, financials, and search hints.
-import { parseTencentQuotes, parseTencentHints, parseTencentStatics, parseTencentPrevClose, logoTicker, lbLogoPath } from "../quotes.js";
+import {
+  parseTencentQuotes,
+  parseTencentHints,
+  parseTencentStatics,
+  parseTencentPrevClose,
+  logoTicker,
+  lbLogoPath,
+  validateHistorySymbol,
+  extractTencentUsKlineSymbol,
+  parseTencentStockKline,
+} from "../quotes.js";
 import { hasLongbridgeCreds, fetchLongbridgeQuotes, fetchLongbridgeNames, fetchLongbridgeFinancials, pickLatestAnnual, fetchValuationRefs } from "../longbridge.js";
 import { fetchDeductedNetIncome } from "../eastmoney.js";
 import { fetchAdjustedEps } from "../finnhub.js";
@@ -113,6 +123,49 @@ export async function getStaticsForSymbols(env, symbols) {
   return names;
 }
 
+async function fetchTencentKlineJson(sym, days, fetchImpl = fetch) {
+  const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${encodeURIComponent(sym)},day,,,${days},qfq`;
+  const res = await fetchImpl(url, {
+    cf: { cacheTtl: 1800, cacheEverything: true },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!res.ok) throw new Error(`kline ${sym} HTTP ${res.status}`);
+  return res.json();
+}
+
+// 全市场前复权日线（A/港/美，腾讯 fqkline）：美股自动解析交易所后缀（.OQ/.N/.A）
+export async function fetchPriceHistory(rawSymbol, { days = 750, fetchImpl = fetch } = {}) {
+  const sym = validateHistorySymbol(rawSymbol);
+  if (!sym) return null;
+  const clampedDays = Math.max(60, Math.min(1250, Math.round(Number(days) || 750)));
+  const isUs = sym.startsWith("us");
+  const hasUsSuffix = isUs && /\.(?:OQ|N|A|P|Z)$/i.test(sym);
+
+  if (isUs && !hasUsSuffix) {
+    const probe = await fetchTencentKlineJson(sym, 5, fetchImpl);
+    const resolved = extractTencentUsKlineSymbol(probe, sym);
+    if (resolved) {
+      const full = await fetchTencentKlineJson(resolved, clampedDays, fetchImpl);
+      const pts = parseTencentStockKline(full, resolved);
+      if (pts.length) return { symbol: sym, resolvedSymbol: resolved, source: "tencent", points: pts };
+    }
+    // 兜底依次尝试 .OQ (Nasdaq) 与 .N (NYSE)
+    for (const sfx of [".OQ", ".N"]) {
+      const cand = sym + sfx;
+      try {
+        const j = await fetchTencentKlineJson(cand, clampedDays, fetchImpl);
+        const pts = parseTencentStockKline(j, cand);
+        if (pts.length > 5) return { symbol: sym, resolvedSymbol: cand, source: "tencent", points: pts };
+      } catch { /* try next */ }
+    }
+    const fallbackPts = parseTencentStockKline(probe, sym);
+    return { symbol: sym, resolvedSymbol: sym, source: "tencent", points: fallbackPts };
+  }
+
+  const j = await fetchTencentKlineJson(sym, clampedDays, fetchImpl);
+  return { symbol: sym, resolvedSymbol: sym, source: "tencent", points: parseTencentStockKline(j, sym) };
+}
+
 export function registerMarketRoutes(app) {
   app.get("/api/quotes", async (c) => {
     const symbols = (c.req.query("symbols") || "").split(",").map((s) => s.trim()).filter((s) => s && s.length <= 16).slice(0, 50);
@@ -168,6 +221,25 @@ export function registerMarketRoutes(app) {
     const maxAge = !ok ? 0 : (divMissing || financialsSource !== "longbridge" ? 3600 : 86400);
     c.header("Cache-Control", maxAge ? `public, max-age=${maxAge}` : "no-store");
     return c.json({ financials, latest, valuationRefs, dividends, financialsSource });
+  });
+
+  app.get("/api/price-history", async (c) => {
+    const sym = validateHistorySymbol(c.req.query("symbol") || "");
+    if (!sym) return c.json({ ok: false, error: "invalid symbol" }, 400);
+    const rawDays = Number(c.req.query("days"));
+    const days = Number.isFinite(rawDays) && rawDays > 0 ? Math.max(60, Math.min(1250, Math.round(rawDays))) : 750;
+    try {
+      const data = await fetchPriceHistory(sym, { days });
+      if (!data || !data.points.length) {
+        c.header("Cache-Control", "no-store");
+        return c.json({ ok: false, symbol: sym, points: [], error: "price_history_unavailable" }, 502);
+      }
+      c.header("Cache-Control", "public, max-age=1800");
+      return c.json({ ok: true, ...data });
+    } catch {
+      c.header("Cache-Control", "no-store");
+      return c.json({ ok: false, symbol: sym, points: [], error: "price_history_unavailable" }, 502);
+    }
   });
 
   app.get("/api/hints", async (c) => {
