@@ -112,3 +112,34 @@ export function parseTencentHints(text) {
   }
   return out.slice(0, 8);
 }
+
+const HISTORY_SYMBOL_RE = /^(?:sh|sz|bj|hk|us)[A-Za-z0-9.]{1,12}$/;
+export function validateHistorySymbol(sym) {
+  return typeof sym === "string" && HISTORY_SYMBOL_RE.test(sym.trim()) ? sym.trim() : "";
+}
+
+// 腾讯美股日 K 必须带交易所后缀（如 usAAPL.OQ / usBRK.B.N）；
+// 无后缀查询 usAAPL 时，返回体 data.usAAPL.qt.usAAPL[2] 会给出精确的 "AAPL.OQ" / "BRK.B.N"。
+export function extractTencentUsKlineSymbol(json, rawSymbol) {
+  const qt = json?.data?.[rawSymbol]?.qt?.[rawSymbol];
+  if (!Array.isArray(qt) || typeof qt[2] !== "string") return "";
+  const code = qt[2].trim();
+  if (!/^[A-Za-z0-9.]+\.(?:OQ|N|A|P|Z)$/i.test(code)) return "";
+  return "us" + code;
+}
+
+// 腾讯 fqkline 日 K 响应 → 升序去重 [[date, close]]（前复权优先 qfqday，次选 day）。
+export function parseTencentStockKline(json, sym) {
+  const d = json?.data?.[sym];
+  const rows = (d && (d.qfqday || d.day)) || [];
+  if (!Array.isArray(rows)) return [];
+  const byDate = new Map();
+  for (const r of rows) {
+    if (!Array.isArray(r) || r.length < 3) continue;
+    const date = String(r[0] || "").slice(0, 10);
+    const close = parseFloat(r[2]);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(close) || close <= 0) continue;
+    byDate.set(date, Math.round(close * 10000) / 10000);
+  }
+  return [...byDate.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+}

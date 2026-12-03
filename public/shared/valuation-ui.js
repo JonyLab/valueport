@@ -563,6 +563,14 @@ export function mountValuationCalc(mount, ctx, { lang, initialMethod, initialInp
     rangeViz.appendChild(track);
   }
 
+  const isEditingCard = Boolean(initialMethod && initialInputs);
+  const revReasonInput = isEditingCard ? el("input", "vc-rev-reason") : null;
+  if (revReasonInput) {
+    revReasonInput.type = "text";
+    revReasonInput.maxLength = 200;
+    revReasonInput.placeholder = lang === "zh" ? "本次修改原因（可选，悬停估值走势图可见）" : "Reason for update (optional, shown on valuation chart)";
+    revReasonInput.setAttribute("aria-label", lang === "zh" ? "本次修改原因" : "Revision reason");
+  }
   const submitBtn = el("button", "vc-submit"); submitBtn.type = "button"; submitBtn.textContent = tx("submit"); submitBtn.disabled = true;
   const saveError = el("p", "vc-guide-error"); saveError.hidden = true; saveError.setAttribute("role", "alert");
   submitBtn.addEventListener("click", async () => {
@@ -570,6 +578,7 @@ export function mountValuationCalc(mount, ctx, { lang, initialMethod, initialInp
     if (lastLow === null || lastHigh === null || !isFinite(lastLow) || !isFinite(lastHigh)) return;
     if (!validValuationRange({ method: MODELS[activeIdx]?.key, scenarioMode: valuationMode, low: lastLow, high: lastHigh })) return;
     const segOut = currentMode === "segment" ? { enabled: true, rows: segments.rows } : { enabled: false, rows: segments.rows || [] };
+    const revReason = revReasonInput ? revReasonInput.value.trim() : "";
     saving = true; submitBtn.disabled = true; submitBtn.textContent = lang === "zh" ? "保存中…" : "Saving…"; saveError.hidden = true;
     flow?.setLocked(true);
     const controls = [...root.querySelectorAll("button,input,textarea,select")].map((control) => [control, control.disabled]);
@@ -577,7 +586,7 @@ export function mountValuationCalc(mount, ctx, { lang, initialMethod, initialInp
     flow?.pause();
     persistDraft();
     try {
-      const result = await onDone({ scenarioMode: valuationMode, method: MODELS[activeIdx].key, inputs: lastForm, derivations: currentDerivations(), segments: segOut, low: Math.min(lastLow, lastHigh), high: Math.max(lastLow, lastHigh), note: noteInput.value.trim(), thesis: readThesis(), ...(managementData ? { managementResearch: managementData } : {}) });
+      const result = await onDone({ scenarioMode: valuationMode, method: MODELS[activeIdx].key, inputs: lastForm, derivations: currentDerivations(), segments: segOut, low: Math.min(lastLow, lastHigh), high: Math.max(lastLow, lastHigh), note: noteInput.value.trim(), thesis: readThesis(), ...(revReason ? { revisionReason: revReason } : {}), ...(managementData ? { managementResearch: managementData } : {}) });
       if (result === false) throw new Error(lang === "zh" ? "保存失败，请重试。" : "Save failed. Please retry.");
       didSave = true; clearTimeout(draftTimer); draftTimer = null; draftStore.clear();
     } catch { saveError.textContent = lang === "zh" ? "未能保存，输入已保留。请稍后重试。" : "Not saved; your input is kept. Please retry shortly."; saveError.hidden = false; }
@@ -607,6 +616,7 @@ export function mountValuationCalc(mount, ctx, { lang, initialMethod, initialInp
   const bdTitle = el("div", "vc-prof-title"); bdTitle.textContent = lang === "zh" ? "估值明细" : "Breakdown";
   bdSec.append(bdTitle, bdMount);
   const saveBar = el("div", "vc-savebar");
+  if (revReasonInput) saveBar.appendChild(revReasonInput);
   saveBar.append(saveError, submitBtn);
   // 栏头一行：左「关键假设」，右「AI 助手」
   const inHead = el("div", "vc-colhead-row");

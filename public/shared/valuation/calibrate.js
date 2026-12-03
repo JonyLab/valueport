@@ -175,7 +175,7 @@ export function buildRevisionEntry({ prevCard, nextValue, at = new Date().toISOS
     nextHigh,
     scenarioMode,
     source,
-    reason: meta?.reason || "",
+    reason: meta?.reason || nextValue.revisionReason || "",
     changes,
     ...(saveSnapshot && prevCard.inputs ? { prevInputs: prevCard.inputs } : {}),
     ...(saveSnapshot ? { prevScenarioMode: prevCard.scenarioMode === "single" ? "single" : "range" } : {}),
